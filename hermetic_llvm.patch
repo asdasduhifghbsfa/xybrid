@@ -1,0 +1,163 @@
+diff --git a/rbe.bzl b/rbe.bzl
+--- a/rbe.bzl
++++ b/rbe.bzl
+@@ -16,7 +16,9 @@
+         "@llvm//constraints/libc:gnu.2.28",
+     ],
+     exec_properties = {{
+-        "container-image": "docker://ubuntu:22.04",
++        # xybrid: use the Docker Hub mirror so worker startup does not need
++        # to contact auth.docker.io before any remote action can run.
++        "container-image": "docker://mirror.gcr.io/library/ubuntu:22.04",
+         "Arch": "amd64",
+         "OSFamily": "Linux",
+     }},
+@@ -31,7 +33,7 @@
+         "@llvm//constraints/libc:gnu.2.28",
+     ],
+     exec_properties = {{
+-        "container-image": "docker://ubuntu:22.04",
++        "container-image": "docker://mirror.gcr.io/library/ubuntu:22.04",
+         "Arch": "arm64",
+         "OSFamily": "Linux",
+     }},
+diff --git a/toolchain/features/legacy/BUILD.bazel b/toolchain/features/legacy/BUILD.bazel
+--- a/toolchain/features/legacy/BUILD.bazel
++++ b/toolchain/features/legacy/BUILD.bazel
+@@ -20,6 +20,9 @@
+     ],
+     args = select({
+         "@platforms//os:none": [],
++        # xybrid: hermetic-llvm's MinGW sysroot ships no libssp, so -fstack-protector
++        # makes clang's MinGW driver pull -lssp/-lssp_nonshared at link (undefined ref).
++        "@platforms//os:windows": [],
+         "//conditions:default": ["-fstack-protector"],
+     }) + [
+         # All warnings are enabled.
+diff --git a/tools/internal/link_wrapper.c b/tools/internal/link_wrapper.c
+--- a/tools/internal/link_wrapper.c
++++ b/tools/internal/link_wrapper.c
+@@ -7,6 +7,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+
+ #ifdef _WIN32
+ #include <io.h>
+@@ -259,10 +260,53 @@
+     return 1;
+ }
+
++static int path_exists(const char *path) {
++    struct stat st;
++    return stat(path, &st) == 0;
++}
++
++static int is_absolute(const char *path) {
++    if (path[0] == '/' || path[0] == '\\') {
++        return 1;
++    }
++    return path[0] != '\0' && path[1] == ':';
++}
++
++/*
++ * Bazel passes tool paths relative to the execution root and runs actions
++ * with cwd == execroot, so relative paths normally resolve as-is. Consumers
++ * like rules_foreign_cc re-invoke the toolchain from other working
++ * directories (e.g. cmake's try-compile scratch dirs) but export the
++ * execroot as EXT_BUILD_ROOT; fall back to resolving against it when the
++ * relative path does not exist from the current working directory.
++ * The resolved allocation is intentionally not freed: the wrapper either
++ * exec()s (never returns) or exits within milliseconds of its subprocesses.
++ */
++static const char *resolve_tool(const char *path) {
++    if (is_absolute(path) || path_exists(path)) {
++        return path;
++    }
++    const char *root = getenv("EXT_BUILD_ROOT");
++    if (root == NULL || root[0] == '\0') {
++        return path;
++    }
++    size_t len = strlen(root) + 1 + strlen(path) + 1;
++    char *resolved = malloc(len);
++    if (resolved == NULL) {
++        return path;
++    }
++    snprintf(resolved, len, "%s/%s", root, path);
++    if (path_exists(resolved)) {
++        return resolved;
++    }
++    free(resolved);
++    return path;
++}
++
+ int main(int argc, char **argv) {
+     (void)argc;
+
+-    const char *clangxx = required_env("LLVM_CLANGXX");
++    const char *clangxx = resolve_tool(required_env("LLVM_CLANGXX"));
+     const char *strip_debug_symbols = getenv("LLVM_STRIP_DEBUG_SYMBOLS");
+     int should_strip_debug_symbols = strip_debug_symbols != NULL && strip_debug_symbols[0] != '\0';
+
+@@ -275,7 +319,7 @@
+     const char *dsym_path = getenv("LLVM_DSYM_PATH");
+     if (dsym_path != NULL && dsym_path[0] != '\0') {
+         const char *link_output = required_env("LLVM_LINK_OUTPUT");
+-        const char *dsymutil = required_env("LLVM_DSYMUTIL");
++        const char *dsymutil = resolve_tool(required_env("LLVM_DSYMUTIL"));
+
+         char *dsym_args[] = {
+             (char *)dsymutil,
+@@ -291,7 +335,7 @@
+         }
+
+         if (should_strip_debug_symbols) {
+-            const char *strip = required_env("LLVM_STRIP");
++            const char *strip = resolve_tool(required_env("LLVM_STRIP"));
+             char *strip_args[] = {
+                 (char *)strip,
+                 "-S",
+diff --git a/runtimes/libunwind/BUILD.bazel b/runtimes/libunwind/BUILD.bazel
+--- a/runtimes/libunwind/BUILD.bazel
++++ b/runtimes/libunwind/BUILD.bazel
+@@ -23,6 +23,24 @@
+     visibility = ["//visibility:public"],
+ )
+
++# xybrid: rustc's windows-gnu target spec hardcodes -lgcc_eh (GCC's unwinder
++# library, which an LLVM/compiler-rt toolchain does not ship). Same problem
++# class as gcc_s above, same treatment: an empty stub satisfies the -l while
++# the real unwinding comes from the toolchain's explicitly-staged runtimes.
++stub_library(
++    name = "gcc_eh",
++    visibility = ["//visibility:public"],
++)
++
++# xybrid: -lgcc is likewise hardcoded by rustc's windows-gnu spec (compiler
++# builtins live in libgcc on a GCC toolchain). Here the clang driver already
++# links compiler-rt builtins (-rtlib=compiler-rt), so an empty stub is the
++# correct resolution.
++stub_library(
++    name = "gcc",
++    visibility = ["//visibility:public"],
++)
++
+ config_setting(
+     name = "stub_libgcc_s",
+     flag_values = {
+@@ -37,6 +55,14 @@
+     ] + select({
+         ":stub_libgcc_s": [":gcc_s"],
+         "//conditions:default": [],
++    }) + select({
++        # xybrid: windows-scoped so every other platform's link action keys
++        # stay byte-identical.
++        "@platforms//os:windows": [
++            ":gcc",
++            ":gcc_eh",
++        ],
++        "//conditions:default": [],
+     }),
+     visibility = ["//visibility:public"],
+ )

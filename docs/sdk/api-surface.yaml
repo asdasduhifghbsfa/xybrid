@@ -1,0 +1,1358 @@
+# API Surface Contract
+# Machine-readable companion to API_REFERENCE.md
+#
+# This file is parsed by tools/scripts/api-contract-check.sh and the /sync-api command.
+# Status values: implemented, partial, stub, planned, na (not applicable
+# to that language, as opposed to `planned` = intended but not built yet)
+#
+# IMPORTANT: When modifying SDK public APIs, update BOTH this file and API_REFERENCE.md.
+
+version: "0.1.0"
+
+classes:
+
+  # -------------------------------------------------------------------
+  # 1. Xybrid (Entry Point)
+  # -------------------------------------------------------------------
+  Xybrid:
+    type: singleton
+    section: "1. Xybrid (Entry Point)"
+    methods:
+      init:
+        async: true
+        params:
+          - { name: apiKey, type: "String?" }
+          - { name: gatewayUrl, type: "String?" }
+          - { name: ingestUrl, type: "String?" }
+          - { name: resourceTelemetry, type: "String?" }
+        # apiKey-bundled init shipped across all four bindings: Dart
+        # Xybrid.init, Kotlin Xybrid.init(context, …), Swift
+        # Xybrid.initialize(apiKey:), Unity XybridClient.Initialize(apiKey:).
+        # Param coverage varies by binding (resourceTelemetry is Dart/Rust
+        # only) — the apiKey path is universal. Unity declares gatewayUrl last,
+        # after ingestUrl, so its pre-existing positional call sites keep
+        # compiling; the other bindings order it before ingestUrl.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      setApiKey:
+        params: [{ name: apiKey, type: String }]
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      setGatewayUrl:
+        params: [{ name: gatewayUrl, type: String }]
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      setPlatformUrl:
+        params: [{ name: url, type: String }]
+        # Points the cloud gateway at staging / self-hosted. Kotlin, Swift and
+        # C# reach it through the generated bolt global rather than a facade
+        # method, so only Dart exposes it on the entry-point class today.
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      setSpeculativeCloud:
+        params: [{ name: enabled, type: bool }]
+        # Process-wide default for trying a registry id at the gateway
+        # while its weights download. It applies only to loads that
+        # do not opt in per-load: fromRegistrySpeculative sets the per-load
+        # override itself and is unaffected by this toggle.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      isSpeculativeCloudEnabled:
+        return: bool
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      releaseMemory:
+        return: int
+        # Host-driven memory release: call from the platform's low-memory
+        # signal. Returns how many loaded models were released; each reloads
+        # itself transparently on its next run.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      setAutoRelease:
+        params: [{ name: enabled, type: bool }]
+        # Opt into releasing least-recently-used idle models when a load hits
+        # device memory pressure. Off by default.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      isAutoReleaseEnabled:
+        return: bool
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      hasApiKey:
+        return: bool
+        # Whether a Xybrid gateway key resolves, from init or the environment.
+        # Gates cloud routing and telemetry; on-device inference needs none.
+        # Dart reaches the bolt global directly and has no facade member.
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      setProviderApiKey:
+        params:
+          - { name: provider, type: String }
+          - { name: apiKey, type: String }
+        # Per-provider key for gateway forwarding. Distinct from the Xybrid
+        # platform key that init/setApiKey configures.
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      jsonSchemaToGbnf:
+        params: [{ name: schemaJson, type: String }]
+        return: String
+        # JSON Schema -> GBNF for GenerationConfig.grammar. Dart, Kotlin and
+        # Swift expose it as a top-level function rather than a member; C# has
+        # no top-level functions, so Unity puts it on XybridClient.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      model:
+        params:
+          - { name: source, type: ModelSource }
+        return: XybridModelLoader
+        notes: "Bindings may provide a registry-ID string shorthand. Creating a loader performs no I/O; load() is the explicit expensive boundary."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      pipeline:
+        params:
+          - { name: yaml, type: "String?" }
+          - { name: filePath, type: "String?" }
+        return: XybridPipelineRef
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      isModelCached:
+        params: [{ name: modelId, type: String }]
+        return: bool
+        notes: "Dart compatibility API: true only when a registry model is extracted and ready to load. Use hasCachedModelData for any managed cache presence."
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      modelCacheStatus:
+        return: CacheStatus
+        notes: "All new cache operations return Futures on Dart; filesystem work runs on the FRB worker pool. Swift and Kotlin are synchronous with an *Async twin for each call (async / suspend on Dispatchers.IO); C# is synchronous."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      modelCacheEntries:
+        return: "List<CacheEntry>"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      hasCachedModelData:
+        params: [{ name: modelId, type: String }]
+        return: bool
+        notes: "True when any registry, extracted, direct Hugging Face, or owned Hub-cache entry exists; this does not imply runtime readiness."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      cachedModelPath:
+        params: [{ name: modelId, type: String }]
+        return: "String?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      extractedModelIds:
+        return: "List<String>"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      removeCachedModel:
+        params: [{ name: modelId, type: String }]
+        return: int
+        notes: "Returns the number of physical cache roots removed. Must not run concurrently with a load of the same model."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      clearModelCache:
+        return: int
+        notes: "Returns the number of physical cache roots removed. Must not run concurrently with model loading."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  # -------------------------------------------------------------------
+  # 2. XybridModelLoader
+  # -------------------------------------------------------------------
+  XybridModelLoader:
+    type: class
+    section: "2. XybridModelLoader"
+    methods:
+      fromRegistry:
+        static: true
+        params: [{ name: modelId, type: String }]
+        return: XybridModelLoader
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      fromBundle:
+        static: true
+        params: [{ name: path, type: String }]
+        return: XybridModelLoader
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      fromDirectory:
+        static: true
+        params: [{ name: path, type: String }]
+        return: XybridModelLoader
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      fromModelFile:
+        static: true
+        params: [{ name: filePath, type: String }]
+        return: XybridModelLoader
+        notes: "Loads a raw GGUF file without hand-written metadata: generates model_metadata.json from the GGUF header, writes it beside the file and loads that directory. An existing model_metadata.json is kept, even one written for another GGUF, so keep one GGUF per directory. Swift: ModelLoader.fromModelFile(_ url: URL), or Xybrid.model(.modelFile(url)). Kotlin: XybridModelLoader.fromModelFile(path: String), or Xybrid.model(ModelSource.modelFile(path)). Dart: XybridModelLoader.fromModelFile(String path); the loader touches no disk until load(), and loadWithProgress() emits only LoadComplete or LoadError."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      fromHuggingFace:
+        static: true
+        params: [{ name: repo, type: String }]
+        return: XybridModelLoader
+        notes: "Requires huggingface feature flag. Downloads and caches model files from HuggingFace Hub."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      fromHuggingfaceWithRevision:
+        static: true
+        params:
+          - { name: repo, type: String }
+          - { name: revision, type: String }
+        return: XybridModel
+        notes: "Pins the load to the commit resolved from a branch, tag, or SHA. The Bolt languages expose this as a synchronous XybridModel constructor; call it off the UI thread."
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      load:
+        async: true
+        return: XybridModel
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      loadWithProgress:
+        return: "Stream<LoadEvent>"
+        # Dart-only. The bolt languages get the same capability through the
+        # separate XybridDownload handle, because their load call blocks.
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      download:
+        # Starts the download in the background without loading, so a blocking
+        # host has something to watch. Returns null for a source with nothing
+        # to fetch (bundle, directory, model file, Hugging Face repo). Named StartDownload
+        # in C#.
+        return: "XybridDownload?"
+        status: { rust: implemented, dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      fromRegistrySpeculative:
+        static: true
+        params: [{ name: modelId, type: String }]
+        return: XybridModelLoader
+        # Tries the same registry id at the gateway while its weights download.
+        # Sets the per-load override itself, so it does not depend on
+        # Xybrid.setSpeculativeCloud.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      willSpeculate:
+        return: bool
+        # Whether load() may speculate: speculation is in effect for this
+        # loader, an API key resolves, and the model is not already cached.
+        # Reads the local cache; never hits the network. The load then asks
+        # the registry and speculates only for a chat model.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  # -------------------------------------------------------------------
+  # 2b. XybridDownload
+  # -------------------------------------------------------------------
+  # A model download running in the background, decoupled from loading it.
+  # Exists because every bolt binding's load call blocks: there is no object to
+  # poll while the weights come down. The download fills the normal SDK cache,
+  # so the load afterwards returns at once. Dart drives the same capability
+  # through XybridModelLoader.loadWithProgress().
+  XybridDownload:
+    type: class
+    section: "2b. XybridDownload"
+    methods:
+      fromRegistry:
+        static: true
+        params: [{ name: modelId, type: String }]
+        return: XybridDownload
+        status: { rust: implemented, dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      status:
+        return: DownloadStatus
+        # Never blocks; safe from a UI thread or a per-frame render loop.
+        status: { rust: implemented, dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      progress:
+        return: "Stream<DownloadStatus>"
+        # AsyncStream (Swift) / Flow (Kotlin) / IAsyncEnumerable (C#) /
+        # iterable subscription (Python). Emits the current snapshot first,
+        # then closes on the terminal state.
+        status: { rust: implemented, dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      isFinished:
+        return: bool
+        status: { rust: implemented, dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      error:
+        return: "String?"
+        # The failure reason once the download ended in failed or cancelled.
+        status: { rust: implemented, dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      cancel:
+        # Stops the transfer within one chunk read and discards the partial
+        # file. Idempotent, and a no-op once terminal.
+        status: { rust: implemented, dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  # -------------------------------------------------------------------
+  # 2c. XybridStreamingSession
+  # -------------------------------------------------------------------
+  # Live-capture ASR: feed microphone PCM in, read partial transcripts out.
+  # Distinct from one-shot transcription of a finished buffer (XybridModel.run).
+  # Flutter reaches the same capability through its own FfiStreamSession.
+  XybridStreamingSession:
+    type: class
+    section: "2c. XybridStreamingSession"
+    methods:
+      stream:
+        # Opened from a loaded model: `model.stream(config)` on Swift/Kotlin,
+        # `model.Stream(config)` on Unity. Spelled `XybridStreamingSession
+        # .forModel(model, config)` on the generated surface, because BoltFFI
+        # only lets an impl block return its own opaque type.
+        params: [{ name: config, type: XybridStreamingConfig }]
+        return: XybridStreamingSession
+        status: { rust: implemented, dart: na, kotlin: implemented, swift: implemented, csharp: implemented }
+      feed:
+        params: [{ name: samples, type: "float[]" }]
+        # PCM f32 mono 16 kHz. Hands the buffer to the session worker and
+        # returns; transcription never runs on the caller's thread.
+        status: { rust: implemented, dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      partials:
+        return: "Stream<XybridPartialResult>"
+        # AsyncStream (Swift) / Flow (Kotlin) / IAsyncEnumerable (C#) /
+        # iterable subscription (Python). A partial produced before
+        # subscribing is delivered immediately, and the stream closes when the
+        # session ends. Dart uses FfiStreamSession.subscribe instead.
+        status: { rust: implemented, dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      flush:
+        return: String
+        # Drains buffered audio and returns the full transcript; ends the session.
+        status: { rust: implemented, dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      reset:
+        # Start a fresh utterance without reloading the model.
+        status: { rust: implemented, dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      cancel:
+        # Stop and discard buffered audio. Named `cancel`, not `close`:
+        # BoltFFI already generates a `close()` on every handle for disposal.
+        status: { rust: implemented, dart: na, kotlin: implemented, swift: implemented, csharp: implemented }
+      isRunning:
+        return: bool
+        status: { rust: implemented, dart: na, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  # -------------------------------------------------------------------
+  # 3. XybridModel
+  # -------------------------------------------------------------------
+  XybridModel:
+    type: class
+    section: "3. XybridModel"
+    properties:
+      modelId:
+        type: String
+        status: { dart: planned, kotlin: planned, swift: planned, csharp: implemented }
+      voices:
+        type: "List<VoiceInfo>?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      defaultVoice:
+        type: "VoiceInfo?"
+        status: { dart: planned, kotlin: partial, swift: partial, csharp: implemented }
+      hasVoices:
+        type: bool
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      defaultGenerationConfig:
+        type: GenerationConfig
+        notes: "Resolved model defaults, including template generation parameters and the reasoning-token floor."
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+    methods:
+      voice:
+        params: [{ name: voiceId, type: String }]
+        return: "VoiceInfo?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      run:
+        async: true
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: config, type: "GenerationConfig?", default: "null" }
+        return: XybridResult
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      runWithOptions:
+        async: true
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: options, type: RunOptions }
+        return: XybridResult
+        notes: "Swift and Kotlin (partial): the same call is run(envelope, options), plus runAsync."
+        status: { rust: implemented, dart: planned, kotlin: partial, swift: partial, csharp: planned }
+      runWithContext:
+        async: true
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: context, type: ConversationContext }
+          - { name: config, type: "GenerationConfig?", default: "null" }
+        return: XybridResult
+        notes: "Swift and Kotlin take RunOptions rather than a GenerationConfig: runWithContext(envelope, context, options)."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      runWithContextOptions:
+        async: true
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: context, type: ConversationContext }
+          - { name: options, type: RunOptions }
+        return: XybridResult
+        notes: "Swift and Kotlin (partial): the same call is runWithContext(envelope, context, options); see runWithContext."
+        status: { rust: implemented, dart: planned, kotlin: partial, swift: partial, csharp: planned }
+      runStreaming:
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: config, type: "GenerationConfig?" }
+        return: "Stream<StreamToken>"
+        notes: "Dart accepts two extra optional named params beyond the contract shape: cancellationToken (issue 10) and preempt (issue 11). preempt defaults to false (drop-if-busy / serialized — the existing behavior). When preempt=true AND a cancellationToken is supplied, the run cancels the model's previously in-flight streaming run before acquiring the model write lock (latest-frame-wins), so a continuous live-capture loop can flip from drop-if-busy to cancel-and-replace without head-of-line blocking. preempt with no token is a no-op. Threaded Dart→FFI→SDK (run_streaming_with_options_preempt); the cancel-and-replace slot is a separate mutex on the model, never held across the handle write lock. Swift (partial): streamTokens(envelope:options:) returns an AsyncSequence of XybridStreamToken; generation config rides XybridRunOptions, cancelling the consuming task stops generation at the next token, and there is no preempt. Kotlin (partial): streamTokens(envelope, options) returns a Flow of XybridStreamToken with the same semantics."
+        status: { dart: implemented, kotlin: partial, swift: partial, csharp: implemented }
+      runStreamingWithOptions:
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: options, type: RunOptions }
+        return: "Stream<StreamToken>"
+        notes: "Swift and Kotlin (partial): streamTokens(envelope, options) takes RunOptions; see runStreaming."
+        status: { rust: implemented, dart: planned, kotlin: partial, swift: partial, csharp: planned }
+      runTtsStreaming:
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: options, type: RunOptions }
+        return: "Stream<TtsStreamEvent>"
+        notes: "Unity RunTtsStreaming and RunTtsStreamingAsync accept an optional audio callback and System.Threading.CancellationToken, returning TtsStreamResult (completed/cancelled/limited/failed). Native RunStream reuses the pull protocol with Audio events carrying owned PCM16 LE, sample_rate, channels, and first_sample per channel. Callbacks run on the draining worker; no foreign callbacks cross the native ABI. Kitten owns text splitting; sentence_chunks and macOS-only accelerate are bundle options. Cancellation reaches native inference independently of the model lock, discards queued packets, and checks queued requests before start. RunOptions resource abort policies apply before synthesis and at packet boundaries; Kitten also polls during inference. Resource aborts preserve AbortedForCloudFallback when permitted; max_grace_tokens counts audio packets, not watcher polls. Completed and limited backend outcomes take precedence over late resource signals; fallback requires confirmed interruption. User cancellation remains a cancelled summary without grace or cloud fallback. ONNX keeps its existing per-sentence postprocessing and boundary cancellation."
+        status: { rust: implemented, dart: implemented, kotlin: na, swift: na, csharp: implemented }
+      runStreamingWithFallback:
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: options, type: RunOptions }
+          - { name: config, type: "GenerationConfig?", default: "null" }
+        return: "Stream<StreamToken>"
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      runStreamingWithContext:
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: context, type: ConversationContext }
+          - { name: config, type: "GenerationConfig?" }
+        return: "Stream<StreamToken>"
+        notes: "Dart accepts the same two extra optional named params as runStreaming: cancellationToken (issue 10) and preempt (issue 11, default false). preempt=true + a cancellationToken makes this run cancel the model's previously in-flight streaming run before taking the write lock (latest-frame-wins). See runStreaming notes for the full cancel-and-replace contract. Swift (partial): the pull API runStreamWithContext(envelope:context:options:) returns a stream id drained with streamNext(streamId:) and closed with streamClose(streamId:); there is no AsyncSequence form and no preempt. Kotlin (partial): the same pull API, runStreamWithContext(envelope, context, options)."
+        status: { dart: implemented, kotlin: partial, swift: partial, csharp: implemented }
+      runStreamingWithContextOptions:
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: context, type: ConversationContext }
+          - { name: options, type: RunOptions }
+        return: "Stream<StreamToken>"
+        notes: "Swift and Kotlin (partial): the pull API runStreamWithContext(envelope, context, options) takes RunOptions; see runStreamingWithContext."
+        status: { rust: implemented, dart: planned, kotlin: partial, swift: partial, csharp: planned }
+      benchmark:
+        async: true
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      warmup:
+        notes: "Runs a tiny inference so the first real call pays no cold-start cost. Exposed on the model as a Future/throwing call (Dart Future<void>, Swift/Kotlin throwing/Unit + *Async variants). Not yet on the Unity C-ABI (pending Unity's migration off the pre-bolt C ABI)."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: planned }
+      unload:
+        notes: "Genuinely frees model memory: resets the SDK executor and drops the backend session (ONNX session removed from cache; llama.cpp model/context dropped). Dart binds it as Future<void> (NOT a sync void). Not yet on the Unity C-ABI (pending migration off the pre-bolt C ABI)."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: planned }
+      isCloudServing:
+        return: bool
+        # True when a run would try the gateway because the local weights are not ready.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      supportsToolCalling:
+        return: "bool?"
+        # Advisory tri-state read off the bundle's tool_calling metadata flag:
+        # null means the bundle says nothing. Gate tool UI on it; enforcement
+        # is independent, at run time — a tools-bearing request against a model
+        # whose chat template has no tool support fails either way.
+        status: { rust: implemented, dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      downloadStatus:
+        return: DownloadStatus
+        # Download state, progress and byte counts in one consistent read; poll
+        # to drive a bar, or subscribe with downloadProgress().
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      awaitDownload:
+        params: [{ name: timeoutMs, type: int }]
+        return: DownloadStatus
+        # Blocks until the download settles or the timeout elapses. Dart uses
+        # the pushed downloadProgress() stream instead.
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      downloadProgress:
+        return: "Stream<DownloadStatus>"
+        # Pushed progress for a speculative load. Dart rides a
+        # flutter_rust_bridge stream sink; the bolt bindings ride BoltFFI's
+        # stream primitive, which carries items Rust -> host only (no closure
+        # crosses the boundary): AsyncStream in Swift, Flow in Kotlin,
+        # IAsyncEnumerable in C#.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      executionProviderInfo:
+        return: ExecutionProviderInfo
+        notes: "Rust only today, as ExecutionProviderInfo::current() (a build-level read, not a model method). It describes ONNX Runtime: name is always cpu, because every ONNX session is built on the CPU execution provider, and coremlAvailable means the Core ML execution provider is linked into the build, not that a session uses it. GGUF, whisper.cpp, Core ML bundle and Candle models are not described. Flutter already reports the linked features through Xybrid.runtimeFeatures(). No binding exports it (see issue 509)."
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+
+  # -------------------------------------------------------------------
+  # 4. XybridPipeline
+  # -------------------------------------------------------------------
+  XybridPipeline:
+    type: class
+    section: "4. XybridPipeline"
+    methods:
+      fromYaml:
+        static: true
+        params: [{ name: yamlContent, type: String }]
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      fromFile:
+        static: true
+        params: [{ name: path, type: String }]
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      fromBundle:
+        static: true
+        params: [{ name: path, type: String }]
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      run:
+        async: true
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: options, type: "RunOptions?", default: "null" }
+        notes: "Constructors collapse PipelineRef loading into one operation. Kotlin and Swift provide off-UI-thread async conveniences; Dart is async; C# exposes the blocking native call and takes no options. Kotlin, Swift and C# return a PipelineResult carrying every stage's output; Dart returns the final stage as an XybridResult. Of RunOptions only correlationId applies; generationConfig or abortOn fail with ConfigError."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      runWithOptions:
+        async: true
+        params:
+          - { name: envelope, type: Envelope }
+          - { name: options, type: RunOptions }
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      runPipelineStreamingWithOptions:
+        params:
+          - { name: yaml, type: String }
+          - { name: envelope, type: Envelope }
+          - { name: options, type: RunOptions }
+          - { name: on_token, type: StreamingCallback }
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+        notes: "Single-stage LLM streaming fast path that preserves caller RunOptions for routing metrics and fallback to non-streaming pipeline execution."
+    properties:
+      name:
+        type: "String?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      isReady:
+        type: bool
+        status: { dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      stageCount:
+        type: int
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      stageNames:
+        type: "List<String>"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  # -------------------------------------------------------------------
+  # 5. Envelope
+  # -------------------------------------------------------------------
+  Envelope:
+    type: abstract
+    section: "5. Envelope"
+    dart_name: XybridEnvelope
+    kotlin_name: XybridEnvelope
+    swift_name: XybridEnvelope
+    csharp_name: Envelope
+    factories:
+      decisionRequestJson:
+        params: [{ name: json, type: String }]
+        notes: "Bounded Liquid SystemOne JSON. Preserves ordered content and numeric identity. Local text/v1 only; package/device qualification is a separate release gate."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      decisionRequest:
+        params: [{ name: request, type: DecisionRequest }]
+        notes: "Ordered typed builders; structured JSON content crosses as text. Uses the existing run API."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      text:
+        params:
+          - { name: text, type: String }
+          - { name: voiceId, type: "String?", default: "null" }
+          - { name: speed, type: "double?", default: "null" }
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      audio:
+        params:
+          - { name: audioBytes, type: "List<int>" }
+          - { name: sampleRate, type: int, default: "16000" }
+          - { name: channels, type: int, default: "1" }
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      toolResults:
+        # The continuation turn after the model asked for tools. Only the
+        # immediately prior assistant turn is replayed. A continuation runs on
+        # every text path — batch, streaming, and both conversation-context
+        # variants; image-bearing conversations are rejected.
+        params:
+          - { name: userText, type: String }
+          - { name: priorAssistantText, type: String }
+          - { name: results, type: "List<ToolResult>" }
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.5.0"
+      embedding:
+        params: [{ name: embedding, type: "List<double>" }]
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      textWithRole:
+        params:
+          - { name: text, type: String }
+          - { name: role, type: MessageRole }
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: implemented }
+      image:
+        params:
+          - { name: imageBytes, type: "List<int>" }
+          - { name: format, type: String }
+        notes: "Supports png, jpeg, and webp. Shared constructor enforces 10 MiB encoded-byte and 16,777,216 decoded-pixel defaults, rejects animated WebP for v1, records width/height metadata, and redacts image bytes from human-readable serialization."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      imageRaw:
+        params:
+          - { name: pixels, type: "List<int>" }
+          - { name: pixelFormat, type: PixelFormat }
+          - { name: width, type: int }
+          - { name: height, type: int }
+          - { name: planes, type: "List<ImagePlane>" }
+          - { name: color, type: "YuvColorInfo?", default: "null" }
+        notes: "Binding surface for camera/canvas frames without JPEG re-encoding. PixelFormat covers rgb8, rgba8, bgra8, nv12, nv21, and i420. Unsupported raw formats such as p010, 10-bit YUV, premultiplied alpha, or opaque handles surface as UnsupportedPixelFormat. Plane validation enforces row stride, pixel stride, extents, and YUV color metadata; diagnostics redact pixel bytes. Dart binding wires through FRB to Envelope::image_raw."
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      userMessage:
+        params:
+          - { name: text, type: String }
+          - { name: images, type: "List<ImageEnvelope>", default: "[]" }
+        notes: "Accepts image envelopes from image() or imageRaw(); rejects text/audio/embedding and nested multipart envelopes."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  # -------------------------------------------------------------------
+  # 6. VoiceInfo
+  # -------------------------------------------------------------------
+  VoiceInfo:
+    type: data
+    section: "6. VoiceInfo (TTS Voice Metadata)"
+    properties:
+      id:
+        type: String
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      name:
+        type: String
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      gender:
+        type: "String?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      language:
+        type: "String?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      style:
+        type: "String?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      isDefault:
+        type: bool
+        status: { dart: planned, kotlin: planned, swift: planned, csharp: planned }
+
+  # -------------------------------------------------------------------
+  # 7. Result Types
+  # -------------------------------------------------------------------
+  XybridResult:
+    type: data
+    section: "7. Result Types"
+    # A result always carries its output. A run whose output has no field here
+    # fails instead of returning success with every payload empty:
+    # UnsupportedModelCapability (code 20) on the bolt bindings, an
+    # "Unsupported model capability:" error on Dart. The same holds for stream
+    # completions.
+    dart_name: XybridResult
+    kotlin_name: XybridResult
+    swift_name: XybridResult
+    csharp_name: InferenceResult
+    properties:
+      decisions:
+        type: "Decisions?"
+        notes: "Typed ordered answers with f64 probabilities and total passes/inputTokens; no generated text."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      tokensIn:
+        type: "int?"
+        notes: "Total evaluated input tokens from envelope metadata; no frozen wire-record fields added."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      tokensOut:
+        type: "int?"
+        notes: "Generated token usage from envelope metadata, zero for decisions."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      success:
+        type: bool
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      error:
+        type: "String?"
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: implemented }
+      text:
+        type: "String?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      audioBytes:
+        type: "Uint8List?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      embedding:
+        type: "Float32List?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      outputType:
+        type: OutputType
+        status: { dart: planned, kotlin: planned, swift: planned, csharp: implemented }
+      latencyMs:
+        type: int
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      modelId:
+        type: String
+        status: { dart: planned, kotlin: planned, swift: planned, csharp: implemented }
+      reasoningContent:
+        type: "String?"
+        notes: "Model reasoning emitted separately from the final answer text."
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      executionTarget:
+        type: ExecutionTarget
+        # Whether the answer came from the device or the cloud gateway.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      speculativeCloudError:
+        type: "String?"
+        notes: "Error from a speculative cloud attempt that recovered locally. Also available in result envelope metadata under speculative_cloud_error."
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: implemented }
+      isFailure:
+        type: bool
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      toolCalls:
+        type: "List<ToolCall>"
+        # Tool calls the model emitted. Empty unless the request offered
+        # tools. The raw tool-call block stays in `text`.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.5.0"
+      hasToolCalls:
+        type: bool
+        # Convenience over `toolCalls.isEmpty`, so the branch a tool loop
+        # actually writes reads the same in every language.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.7.0"
+      phonemeTimings:
+        type: "List<PhonemeTiming>"
+        # When each phoneme is spoken in audioBytes, for lip sync. Filled by
+        # ONNX TTS models that declare a `duration` / `durations` / `pred_dur`
+        # output (MODEL_METADATA.md, TTSAudioEncode); empty otherwise, and for
+        # streaming TTS, zzz engines, codec TTS and cloud results. Rides in the
+        # result envelope's `phoneme_timings` metadata entry (a JSON array), so
+        # Kotlin, Swift and Python can parse that until they get the typed
+        # field; Dart results carry no metadata. Rust:
+        # InferenceResult::phoneme_timings().
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: implemented }
+        since: "0.17.0"
+      hasPhonemeTimings:
+        type: bool
+        # Convenience over `phonemeTimings.isEmpty`, like hasToolCalls.
+        status: { dart: planned, kotlin: planned, swift: planned, csharp: implemented }
+        since: "0.17.0"
+      audioAsWav:
+        type: "Uint8List?"
+        status: { dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      metrics:
+        type: InferenceMetrics
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  InferenceMetrics:
+    type: data
+    section: "7. Result Types"
+    dart_name: XybridInferenceMetrics
+    kotlin_name: XybridInferenceMetrics
+    swift_name: XybridInferenceMetrics
+    csharp_name: InferenceMetrics
+    properties:
+      totalMs:
+        type: int
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      ttftMs:
+        type: "int?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      tokensPerSecond:
+        type: "double?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      prefillTps:
+        type: "double?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      decodeTps:
+        type: "double?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      tokensOut:
+        type: "int?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      stageLatenciesMs:
+        type: "List<StageLatency>"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  StageLatency:
+    type: data
+    section: "7. Result Types"
+    dart_name: XybridStageLatency
+    kotlin_name: XybridStageLatency
+    swift_name: XybridStageLatency
+    csharp_name: StageLatency
+    properties:
+      stageId:
+        type: String
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      latencyMs:
+        type: int
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  PhonemeTiming:
+    type: data
+    section: "7. Result Types"
+    # One entry of XybridResult.phonemeTimings. start/end are seconds from the
+    # first sample of the returned audio (after silence trimming and chunk
+    # crossfades). Entries are in order, never overlap and stay inside the
+    # audio; pads and silence tokens are not listed. Rust:
+    # xybrid_core::ir::PhonemeTiming (also xybrid_sdk::ir), serialized as
+    # {"phoneme","start","end"} in the `phoneme_timings` metadata entry.
+    csharp_name: PhonemeTiming
+    since: "0.17.0"
+    properties:
+      phoneme:
+        type: String
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: implemented }
+      start:
+        type: double
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: implemented }
+      end:
+        type: double
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: implemented }
+
+  PipelineResult:
+    type: data
+    section: "4. XybridPipeline"
+    # Every stage's output, not only the final one: an ASR -> LLM -> TTS run
+    # exposes the transcript and the reply alongside the audio. The run fails
+    # when any of those outputs cannot be represented (see XybridResult).
+    dart_name: XybridPipelineResult
+    kotlin_name: XybridPipelineResult
+    swift_name: XybridPipelineResult
+    csharp_name: PipelineResult
+    properties:
+      outputType:
+        type: OutputType
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      latencyMs:
+        type: int
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      stages:
+        type: "List<StageResult>"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      text:
+        type: "String?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      audioBytes:
+        type: "Uint8List?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  StageResult:
+    type: data
+    section: "4. XybridPipeline"
+    dart_name: XybridStageResult
+    kotlin_name: XybridStageResult
+    swift_name: XybridStageResult
+    csharp_name: StageResult
+    properties:
+      stageId:
+        type: String
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      outputType:
+        type: OutputType
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      latencyMs:
+        type: int
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      executionTarget:
+        type: ExecutionTarget
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      metrics:
+        type: InferenceMetrics
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      text:
+        type: "String?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+      audioBytes:
+        type: "Uint8List?"
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  # -------------------------------------------------------------------
+  # 8. Supporting Types
+  # -------------------------------------------------------------------
+  ConversationContext:
+    type: class
+    section: "8. Supporting Types"
+    methods:
+      history:
+        return: "List<Envelope>"
+        notes: "Snapshot of history turns; excludes the persistent system envelope. Cannot fail: the context holds only envelopes pushed through this binding."
+        status: { dart: planned, kotlin: implemented, swift: implemented, csharp: implemented }
+    status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  MessageRole:
+    type: enum
+    section: "8. Supporting Types"
+    values: [system, user, assistant]
+    status: { dart: implemented, kotlin: planned, swift: planned, csharp: implemented }
+
+  # Raw-frame supporting types referenced by Envelope.imageRaw (vision feature).
+  # The Rust shapes exist in xybrid-core::ir::envelope; the Dart binding surface
+  # landed with the imageRaw bindings (realtime vision Phase B). kotlin/swift/csharp
+  # remain planned.
+  PixelFormat:
+    type: enum
+    section: "8. Supporting Types"
+    notes: "Raw pixel-buffer formats accepted by Envelope.imageRaw. Serialized lowercase. Unsupported raw formats (p010, 10-bit YUV, premultiplied alpha, opaque handles) surface as UnsupportedPixelFormat before any pixel bytes are read."
+    values: [rgb8, rgba8, bgra8, nv12, nv21, i420]
+    status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+
+  ImagePlane:
+    type: data
+    section: "8. Supporting Types"
+    notes: "One memory plane inside a raw pixel image. Packed RGB-family inputs carry a single plane; NV12/NV21 carry two; I420 carries three. Plane validation enforces row stride, pixel stride, and extents."
+    properties:
+      offset:
+        type: int
+        notes: "Byte offset into the raw pixel buffer where this plane begins."
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      rowStride:
+        type: int
+        notes: "Bytes between adjacent rows in this plane (Rust: row_stride)."
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      pixelStride:
+        type: int
+        notes: "Bytes between adjacent samples in the same row (Rust: pixel_stride)."
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      width:
+        type: int
+        notes: "Plane width in samples. Chroma planes are usually subsampled."
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      height:
+        type: int
+        notes: "Plane height in samples. Chroma planes are usually subsampled."
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+
+  YuvColorMatrix:
+    type: enum
+    section: "8. Supporting Types"
+    notes: "YUV color conversion matrix for raw YUV camera frames. Serialized lowercase."
+    values: [bt601, bt709, bt2020]
+    status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+
+  YuvColorRange:
+    type: enum
+    section: "8. Supporting Types"
+    notes: "YUV luma/chroma numeric range. Serialized lowercase."
+    values: [limited, full]
+    status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+
+  YuvColorInfo:
+    type: data
+    section: "8. Supporting Types"
+    notes: "Color metadata required for raw YUV camera frames (nv12, nv21, i420). RGB-family raw inputs must not carry it."
+    properties:
+      matrix:
+        type: YuvColorMatrix
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      range:
+        type: YuvColorRange
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+
+  GenerationConfig:
+    type: data
+    section: "8. Supporting Types"
+    status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+    properties:
+      maxTokens:
+        type: "int?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      temperature:
+        type: "double?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      topP:
+        type: "double?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      minP:
+        type: "double?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      topK:
+        type: "int?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      repetitionPenalty:
+        type: "double?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      stopSequences:
+        type: "List<String>?"
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+      grammar:
+        type: "String?"
+        # GBNF grammar constraining decoding. Build one from a JSON Schema with
+        # jsonSchemaToGbnf, or pass raw GBNF. llama.cpp-only; other backends
+        # ignore it.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.8.0"
+      tools:
+        type: "List<ToolDefinition>?"
+        # Tools the model may call this turn. Empty/null = no tool calling.
+        # llama.cpp-only; unsupported paths reject a tool-bearing request
+        # rather than generating without the tools.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.5.0"
+    factories:
+      greedy:
+        status: { dart: implemented, kotlin: implemented, swift: planned, csharp: implemented }
+      creative:
+        status: { dart: implemented, kotlin: implemented, swift: planned, csharp: implemented }
+
+  ToolDefinition:
+    type: data
+    section: "8. Supporting Types"
+    csharp_name: XybridToolDefinition
+    since: "0.5.0"
+    notes: "A tool the model may call. `parametersJson` is the argument JSON Schema carried as a JSON string — no FFI generator can describe an arbitrary JSON tree. Invalid JSON fails the run rather than dropping the tool. On C# the tool is added via GenerationConfig.AddTool(name, description, parametersJson)."
+    status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  ToolCall:
+    type: data
+    section: "8. Supporting Types"
+    csharp_name: XybridToolCall
+    since: "0.5.0"
+    notes: "One tool call the model emitted, read from XybridResult.toolCalls. Echo `id` back as ToolResult.callId."
+    status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  ToolResult:
+    type: data
+    section: "8. Supporting Types"
+    csharp_name: XybridToolResult
+    since: "0.5.0"
+    notes: "The outcome of running one tool, fed back via Envelope.toolResults. One run is one model turn, so the tool loop lives in app code."
+    status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+
+  StreamToken:
+    type: data
+    section: "8. Supporting Types"
+    # Kotlin and Swift reach this through a `StreamToken` typealias over the
+    # generated bolt type, the same way ToolCall/GenerationConfig work there.
+    status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+    properties:
+      speculativeCloudError:
+        type: "String?"
+        notes: "Flutter carries the recovered cloud error on the final token; other bindings can inspect the completed inference result."
+        status: { dart: implemented, kotlin: na, swift: na, csharp: na }
+      toolCalls:
+        type: "List<ToolCall>"
+        # Tool calls the model emitted, on the terminal token only. Tool-call
+        # blocks are suppressed from the streamed text, so a streaming caller
+        # dispatches these rather than parsing token text.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.7.0"
+      rawText:
+        type: "String?"
+        # The completed turn's raw output text, tool-call block included —
+        # what the tool-results envelope needs as priorAssistantText. Set only
+        # alongside a non-empty toolCalls; NOT the same as cumulativeText,
+        # which is the emitted (block-suppressed) text.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.7.0"
+      hasToolCalls:
+        type: bool
+        # Only ever true on the terminal token. Call blocks are suppressed
+        # from the streamed text, so this is what a streaming loop branches
+        # on rather than the token text.
+        status: { dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.7.0"
+
+  # -------------------------------------------------------------------
+  # 9. Configuration Types
+  # -------------------------------------------------------------------
+  TelemetryConfiguration:
+    type: data
+    section: "9. Configuration Types"
+    status: { dart: stub, kotlin: planned, swift: planned, csharp: implemented }
+
+  CsTelemetryConfig:
+    type: builder
+    section: "9. Configuration Types"
+    csharp_path: "Xybrid.TelemetryConfig"
+    status: { csharp: implemented }
+    stability: { csharp: stable }
+    not_applicable: [dart, kotlin, swift, rust]
+    since: "0.1.0-beta11"
+    notes: "Unity / C# SDK telemetry builder + lifecycle surface. Constructor takes only (apiKey) and binds to the SDK's default ingest URL (https://ingest.xybrid.dev); use WithEndpoint to target a self-hosted collector. The Endpoint property reports the currently resolved URL. Fluent setters mutate in place and return `this`. Lifecycle methods live on XybridClient (InitializeTelemetry consumes the config handle, FlushTelemetry / ShutdownTelemetry are idempotent)."
+    methods:
+      constructor:
+        name: TelemetryConfig
+        parameters:
+          - { name: apiKey, type: string }
+        returns: TelemetryConfig
+        description: "Creates a new config bound to the SDK's default ingest endpoint. Throws ArgumentException if apiKey is null, empty, or whitespace."
+        since: "0.1.0-beta12"
+      Endpoint:
+        name: Endpoint
+        property: true
+        returns: string
+        description: "Currently resolved ingest endpoint. Returns the SDK default until WithEndpoint is called, then the override."
+        since: "0.1.0-beta12"
+      with_endpoint:
+        name: WithEndpoint
+        parameters:
+          - { name: endpoint, type: string }
+        returns: TelemetryConfig
+        description: "Overrides the ingest endpoint. Use for self-hosted collectors. Throws ArgumentException on null/empty/whitespace."
+        since: "0.1.0-beta12"
+      with_app_version:
+        name: WithAppVersion
+        parameters:
+          - { name: appVersion, type: string }
+        returns: TelemetryConfig
+        description: "Sets the application version reported with every telemetry event."
+        since: "0.1.0-beta11"
+      with_device_label:
+        name: WithDeviceLabel
+        parameters:
+          - { name: deviceLabel, type: string }
+        returns: TelemetryConfig
+        description: "Sets a human-readable device label reported with every telemetry event."
+        since: "0.1.0-beta11"
+      with_device_attribute:
+        name: WithDeviceAttribute
+        parameters:
+          - { name: key, type: string }
+          - { name: value, type: string }
+        returns: TelemetryConfig
+        description: "Adds or replaces a custom device attribute under device.custom."
+        since: "0.1.0-beta11"
+      with_batch_size:
+        name: WithBatchSize
+        parameters:
+          - { name: batchSize, type: uint }
+        returns: TelemetryConfig
+        description: "Sets the maximum number of events buffered before flushing."
+        since: "0.1.0-beta11"
+      with_flush_interval:
+        name: WithFlushInterval
+        parameters:
+          - { name: interval, type: TimeSpan }
+        returns: TelemetryConfig
+        description: "Sets the background flush interval; fractional seconds are truncated."
+        since: "0.1.0-beta11"
+      InitializeTelemetry:
+        name: InitializeTelemetry
+        static: true
+        parameters:
+          - { name: config, type: TelemetryConfig }
+        returns: void
+        description: "Starts the telemetry sender. Consumes the config handle. Throws InvalidOperationException if XybridClient is not initialized or if telemetry is already initialized."
+        since: "0.1.0-beta11"
+      FlushTelemetry:
+        name: FlushTelemetry
+        static: true
+        returns: void
+        description: "Forces a synchronous flush of buffered telemetry events. No-op if telemetry was never initialized."
+        since: "0.1.0-beta11"
+      ShutdownTelemetry:
+        name: ShutdownTelemetry
+        static: true
+        returns: void
+        description: "Shuts down the telemetry sender. Idempotent and fire-and-forget; no-op if telemetry was never initialized or already shut down."
+        since: "0.1.0-beta11"
+
+  RustTelemetryConfig:
+    type: builder
+    section: "9. Configuration Types"
+    rust_path: "xybrid_sdk::telemetry::TelemetryConfig"
+    status: { rust: implemented }
+    stability: { rust: stable }
+    not_applicable: [dart, kotlin, swift, csharp]
+    since: "0.1.0-beta10"
+    notes: "Rust-only SDK telemetry builder surface. Non-Rust SDKs do not expose TelemetryConfig in this batch."
+    methods:
+      with_device_label:
+        name: with_device_label
+        parameters:
+          - { name: label, type: "impl Into<String>" }
+        returns: Self
+        description: "Sets a human-friendly label displayed alongside the stable device identifier."
+        since: "0.1.0-beta10"
+      with_hardware:
+        name: with_hardware
+        parameters:
+          - { name: profile, type: DeviceProfile }
+        returns: Self
+        description: "Supplies the complete hardware profile and disables automatic hardware detection."
+        since: "0.1.0-beta10"
+      with_hardware_chip:
+        name: with_hardware_chip
+        parameters:
+          - { name: chip, type: "impl Into<String>" }
+        returns: Self
+        description: "Overrides the detected chip family."
+        since: "0.1.0-beta10"
+      with_hardware_ram_gb:
+        name: with_hardware_ram_gb
+        parameters:
+          - { name: gb, type: u32 }
+        returns: Self
+        description: "Overrides the detected RAM size in GB."
+        since: "0.1.0-beta10"
+      with_hardware_os:
+        name: with_hardware_os
+        parameters:
+          - { name: os, type: "impl Into<String>" }
+          - { name: version, type: "impl Into<String>" }
+        returns: Self
+        description: "Overrides the detected OS name and OS version."
+        since: "0.1.0-beta10"
+      with_hardware_arch:
+        name: with_hardware_arch
+        parameters:
+          - { name: arch, type: "impl Into<String>" }
+        returns: Self
+        description: "Overrides the detected CPU architecture."
+        since: "0.1.0-beta10"
+      with_device_attribute:
+        name: with_device_attribute
+        parameters:
+          - { name: key, type: "impl Into<String>" }
+          - { name: value, type: "impl Into<String>" }
+        returns: Self
+        description: "Adds an app-provided string attribute under device.custom."
+        since: "0.1.0-beta10"
+      with_auto_hardware_detection:
+        name: with_auto_hardware_detection
+        parameters:
+          - { name: enabled, type: bool }
+        returns: Self
+        description: "Enables or disables automatic hardware detection; default is true. When disabled and no explicit overrides are supplied, the SDK omits the `device` object and skips auto-generation of `device_id` on emitted events."
+        since: "0.1.0-beta10"
+      with_hostname_capture:
+        name: with_hostname_capture
+        parameters:
+          - { name: enabled, type: bool }
+        returns: Self
+        description: "Enables or disables hostname capture; default is false."
+        since: "0.1.0-beta10"
+      with_resource_telemetry:
+        name: with_resource_telemetry
+        parameters:
+          - { name: mode, type: "ResourceTelemetryMode" }
+        returns: Self
+        description: >-
+          Enables per-inference resource telemetry (CPU avg/peak, process
+          RSS peak, min available memory, memory-pressure peak, thermal peak,
+          battery end, sample count). When the mode is not `Off`,
+          `init_platform_telemetry` pre-warms a process-wide
+          `ResourceMonitor` and every subsequent `XybridModel::run*` /
+          `Pipeline::run*` call attaches a `resource_summary` object to its
+          `ModelComplete` / `PipelineComplete` telemetry event. The env var
+          `XYBRID_RESOURCE_TELEMETRY=off|boundary|summary|debug_local` wins
+          over this config value. Full contract at
+          `docs/sdk/resource-telemetry.md`. Default is `Off`.
+        since: "0.1.0-beta12"
+
+  XybridConfiguration:
+    type: data
+    section: "9. Configuration Types"
+    status: { dart: planned, kotlin: planned, swift: planned, csharp: planned }
+
+  SdkConfig:
+    type: data
+    section: "9. Configuration Types"
+    rust_path: "xybrid_sdk::SdkConfig"
+    status: { rust: implemented }
+    stability: { rust: stable }
+    not_applicable: [dart, kotlin, swift, csharp]
+    since: "0.1.0-beta12"
+    notes: >-
+      Rust-side init configuration consumed by `init_sdk_cache_dir`. Non-Rust
+      bindings register the binding identifier themselves, at the entry points
+      listed in `docs/telemetry/registry.md`; they do not expose `SdkConfig`
+      directly. The `binding` field and its methods are deprecated: nothing
+      reads them. Rust apps use `set_binding` or `init().binding()`.
+    properties:
+      cache_dir:
+        type: "Option<PathBuf>"
+        description: "Custom cache directory. Required on Android, optional elsewhere."
+        since: "0.1.0-beta10"
+      binding:
+        type: "Option<&'static str>"
+        description: >-
+          Deprecated and never read. Register the binding with
+          `xybrid_sdk::set_binding` or `xybrid_sdk::init().binding()`.
+        since: "0.1.0-beta12"
+    methods:
+      with_binding:
+        name: with_binding
+        parameters:
+          - { name: binding, type: "&'static str" }
+        returns: Self
+        description: "Deprecated, no effect: stores a binding nothing reads."
+        since: "0.1.0-beta12"
+      binding:
+        name: binding
+        returns: "&'static str"
+        description: "Deprecated, no effect: returns the stored binding, not the one requests report."
+        since: "0.1.0-beta12"
+  RunOptions:
+    type: data
+    section: "8. Supporting Types"
+    properties:
+      abortPolicy:
+        type: AbortPolicy
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+      cloudProvider:
+        type: "String?"
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+      cloudModel:
+        type: "String?"
+        notes: "Model for the cloud fallback leg, sent to the Xybrid gateway unchanged; unset sends openai/gpt-4o-mini. Frontier models use canonical OpenRouter ids (vendor/model)."
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+      cloudGatewayUrl:
+        type: "String?"
+        notes: "Optional Xybrid cloud gateway base URL. Customer builds accept HTTPS Xybrid hosts with a /v1 base path; debug builds also accept local/private gateways for local platform stacks."
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+      correlationId:
+        type: "String?"
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+      maxGraceTokens:
+        type: "int?"
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+      # Live-mode / frame-session concept (realtime vision Phase B, issue 14).
+      # Surfaced on the streaming run-options path for continuous live-capture
+      # loops (e.g. the Flutter vision-live loop). The caller generates the id;
+      # the SDK treats it as an opaque tag. Telemetry note below.
+      frameSessionId:
+        type: "String?"
+        notes: "Caller-supplied UUID identifying one continuous live-capture session. Generated by the caller (the Flutter live loop), opaque to the SDK. Tags every inference in the session so telemetry can roll up per session instead of per frame. Null for one-shot runs. Rust: RunOptions.frame_session_id field. Dart: surfaced as the optional frameSessionId parameter on the streaming run methods (FfiRunOptions.frame_session_id under the hood); there is no standalone Dart RunOptions builder yet (issue 14)."
+        status: { dart: implemented, rust: implemented, kotlin: planned, swift: planned, csharp: planned }
+      liveMode:
+        type: bool
+        notes: "When true, marks the run as part of a continuous live-capture session. Live-mode inferences carry frame_session_id + live_mode on the wire and are rate-limited (~1 wire row/sec per frame_session_id) at the telemetry dispatch funnel rather than emitted per frame. Defaults to false (per-run telemetry, byte-for-byte unchanged). Set implicitly via with_frame_session / the frameSessionId streaming parameter — callers don't toggle it directly (issue 14)."
+        status: { dart: implemented, rust: implemented, kotlin: planned, swift: planned, csharp: planned }
+    methods:
+      with_generation_config:
+        params: [{ name: config, type: GenerationConfig }]
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      with_abort_policy:
+        params: [{ name: policy, type: AbortPolicy }]
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      with_cancellation_token:
+        params: [{ name: token, type: CancellationToken }]
+        notes: "Rust builder that attaches a CancellationToken to the run options and makes the AbortPolicy observe UserCancelled. The Dart binding does not expose a with_cancellation_token builder; instead the streaming run methods take an optional cancellationToken parameter that wires the token + UserCancelled observation under the hood (issue 10). dart stays planned for this exact builder shape — the capability is reachable via the streaming parameter."
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      with_correlation_id:
+        params: [{ name: correlationId, type: String }]
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      with_frame_session:
+        notes: "Tag this run as part of a live-capture session: sets frameSessionId (caller-supplied UUID) and liveMode=true. Streaming run-options path only; the SDK rate-limits the session's telemetry to ~1 wire row/sec per frame_session_id (issue 14). Rust: RunOptions::with_frame_session builder. Dart does NOT expose this exact builder — the capability is reachable via the frameSessionId parameter on the streaming run methods, which wires FfiRunOptions.frame_session_id -> with_frame_session under the hood (same pattern as with_cancellation_token), so dart stays planned for the builder shape itself."
+        params:
+          - { name: frameSessionId, type: String }
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+
+  AbortPolicy:
+    type: data
+    section: "8. Supporting Types"
+    properties:
+      stop_on:
+        type: "List<AbortSignal>"
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      stopOn:
+        type: "Set<AbortSignal>"
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+      fallback_to_cloud:
+        type: bool
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      fallbackToCloud:
+        type: bool
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+      max_grace_tokens:
+        type: int
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      maxGraceTokens:
+        type: "int?"
+        status: { dart: implemented, rust: planned, kotlin: planned, swift: planned, csharp: planned }
+
+  AbortSignal:
+    type: enum
+    section: "8. Supporting Types"
+    variants:
+      UserCancelled:
+        notes: "User-initiated cancellation. Reachable from Dart (issue 10) via the CancellationToken handle passed to the streaming run methods: cancelling the token makes the run's AbortPolicy observe UserCancelled and halts generation at the next token boundary. The Dart AbortSignal enum itself does not expose a userCancelled value — cancellation is driven by the token, not by adding the signal to a Dart policy. Local streaming abort is cooperative and checked per-token before each emitted token."
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      MemoryPressureWarn:
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      MemoryPressureCritical:
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+      ThermalHot:
+        status: { rust: implemented, dart: planned, kotlin: planned, swift: planned, csharp: planned }
+      ThermalCritical:
+        status: { rust: implemented, dart: implemented, kotlin: planned, swift: planned, csharp: planned }
+
+  CancellationToken:
+    type: class
+    section: "8. Supporting Types"
+    notes: "Cooperative cancel handle for an in-flight run. In Rust it is paired with a RunOptions via with_cancellation_token; in Dart the caller constructs a CancellationToken and passes it to the streaming run methods (runStreaming / runStreamingWithContext / runStreamingWithFallback) via the optional cancellationToken parameter. Local streaming abort is cooperative: the token's cancelled state is checked before every emitted token, so cancellation takes effect at the next token boundary, not mid-token, and the model write lock is released promptly. The Dart binding surface (cancel handle exposing cancel() / isCancelled, plus sink-close-as-cancel when the Dart stream is unsubscribed mid-run) was wired by issue 10. Issue 11 reuses the same token for preemptive cancel-and-replace: when runStreaming/runStreamingWithContext are called with preempt=true, the token is registered in the model's in-flight slot and a later preempting run cancels it (latest-frame-wins) before acquiring the write lock — so a stale run halts and releases the lock instead of blocking the new one. On the bolt bindings (Kotlin, Swift, C#) the token is a REQUIRED argument on every run entry point, because BoltFFI cannot express an optional handle parameter; the hand-written wrappers manufacture a throwaway token for callers who do not pass one, and wire host-native cancellation (Swift Task, Kotlin coroutine Job, .NET CancellationToken) to it."
+    methods:
+      cancel:
+        notes: "Request cooperative cancellation of the associated run. Takes effect at the next token boundary."
+        status: { rust: implemented, dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.10.0"
+      is_cancelled:
+        notes: "Whether cancellation has been requested (Dart: isCancelled getter; Kotlin/Swift/C#: isCancelled())."
+        return: bool
+        status: { rust: implemented, dart: implemented, kotlin: implemented, swift: implemented, csharp: implemented }
+        since: "0.10.0"

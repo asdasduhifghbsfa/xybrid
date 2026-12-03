@@ -1,0 +1,2223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ModelMetadata",
+  "description": "Complete model metadata describing execution strategy",
+  "type": "object",
+  "properties": {
+    "description": {
+      "description": "Optional: Human-readable description",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "execution_template": {
+      "description": "Execution template defining how to run the model",
+      "$ref": "#/$defs/ExecutionTemplate"
+    },
+    "files": {
+      "description": "List of files included in the model bundle",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "max_chunk_chars": {
+      "description": "Optional: Maximum text characters per TTS chunk.\n\nOverrides the default chunking limit (350 chars) for models that need\nshorter sequences. Smaller models (e.g., KittenTTS nano with 15M params)\nproduce better quality with shorter chunks (150-200 chars).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "metadata": {
+      "description": "Optional: Additional metadata",
+      "type": "object",
+      "additionalProperties": true,
+      "default": {}
+    },
+    "model_id": {
+      "description": "Model identifier",
+      "type": "string"
+    },
+    "postprocessing": {
+      "description": "Postprocessing steps to apply to output data",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PostprocessingStep"
+      }
+    },
+    "preprocessing": {
+      "description": "Preprocessing steps to apply to input data",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PreprocessingStep"
+      }
+    },
+    "trim_trailing_samples": {
+      "description": "Optional: Number of trailing audio samples to trim per TTS chunk.\n\nSome TTS models produce trailing artifacts at the end of each chunk.\nKittenTTS trims 5000 samples (~208ms at 24kHz) per chunk.\nSet to 0 or omit to disable trimming.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "version": {
+      "description": "Model version",
+      "type": "string"
+    },
+    "vision_encoder": {
+      "description": "Optional sibling vision encoder / mmproj declaration for VLMs.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VisionEncoderConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "voices": {
+      "description": "Optional: Voice configuration for TTS models",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VoiceConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "model_id",
+    "version",
+    "execution_template",
+    "files"
+  ],
+  "$defs": {
+    "ByteFieldSpec": {
+      "description": "How one text field becomes a row of byte ids and its mask.\n\nEach UTF-8 byte `b` becomes the id `b + offset`. The row is cut at\n`max_len` bytes (possibly inside a multi-byte character) and zero padded;\nthe mask is `true` exactly where an id was written.",
+      "type": "object",
+      "properties": {
+        "ids_input": {
+          "description": "Int64 input receiving the ids.",
+          "type": "string"
+        },
+        "mask_input": {
+          "description": "Bool input receiving the mask.",
+          "type": "string"
+        },
+        "max_len": {
+          "description": "Row length in bytes.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "offset": {
+          "description": "Added to every byte. At least 1, so a byte id is never the padding id 0.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "overflow": {
+          "description": "What to do with text longer than `max_len` bytes.",
+          "$ref": "#/$defs/ByteOverflow"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "offset",
+        "max_len",
+        "overflow",
+        "ids_input",
+        "mask_input"
+      ]
+    },
+    "ByteOverflow": {
+      "description": "What a byte field does with text longer than its `max_len`.",
+      "oneOf": [
+        {
+          "description": "Keep the first `max_len` bytes.",
+          "type": "string",
+          "const": "Truncate"
+        },
+        {
+          "description": "Refuse the request.",
+          "type": "string",
+          "const": "Reject"
+        }
+      ]
+    },
+    "Choice": {
+      "description": "One candidate offered to a choice scorer.\n\n`id` names the candidate in the result; `text` is what the model reads.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Caller-chosen identifier, unique within one request.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The candidate as the model sees it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ]
+    },
+    "ChoiceScorerSpec": {
+      "description": "How a choice scorer reads its inputs and produces one logit per candidate.\n\nSerialized with a `\"type\"` tag naming the variant. New scorer kinds are\nadded as variants, so match with a wildcard arm.",
+      "oneOf": [
+        {
+          "description": "An ONNX model that reads the context and every candidate as UTF-8\nbyte ids and returns a `[1, N]` float32 logit per candidate.",
+          "type": "object",
+          "properties": {
+            "choice": {
+              "description": "Encoding of each candidate's text.",
+              "$ref": "#/$defs/ByteFieldSpec"
+            },
+            "choice_mask_input": {
+              "description": "Bool input marking which of the `N` candidate rows are offered.",
+              "type": "string"
+            },
+            "context": {
+              "description": "Encoding of the context.",
+              "$ref": "#/$defs/ByteFieldSpec"
+            },
+            "fixed_choices": {
+              "description": "Candidates the model always offers, appended after the caller's.\nTheir ids are reserved: a caller choice may not reuse one.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Choice"
+              }
+            },
+            "logits_output": {
+              "description": "Float32 output holding one logit per candidate row.",
+              "type": "string"
+            },
+            "max_choices": {
+              "description": "Most candidates one request may offer, counting the fixed choices.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "model_file": {
+              "description": "ONNX file, relative to the model directory.",
+              "type": "string"
+            },
+            "scoring_temperature": {
+              "description": "Divides every logit before the softmax. Finite and greater than zero;\n`None` means 1.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "type": {
+              "type": "string",
+              "const": "OnnxByteOptionScorer"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "model_file",
+            "context",
+            "choice",
+            "choice_mask_input",
+            "logits_output",
+            "max_choices"
+          ]
+        }
+      ]
+    },
+    "ExecutionMode": {
+      "description": "Execution mode for a pipeline stage",
+      "oneOf": [
+        {
+          "description": "Run the model once (default)",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "SingleShot"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Run the model in an autoregressive loop",
+          "type": "object",
+          "properties": {
+            "end_token_id": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "max_tokens": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "repetition_penalty": {
+              "type": "number",
+              "format": "float",
+              "default": 0.0
+            },
+            "start_token_id": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "type": {
+              "type": "string",
+              "const": "Autoregressive"
+            }
+          },
+          "required": [
+            "type",
+            "max_tokens",
+            "start_token_id",
+            "end_token_id"
+          ]
+        },
+        {
+          "description": "Whisper-specific decoder with KV cache and forced tokens",
+          "type": "object",
+          "properties": {
+            "end_token_id": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "language_token_id": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "max_tokens": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "no_timestamps_token_id": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "repetition_penalty": {
+              "type": "number",
+              "format": "float",
+              "default": 1.100000023841858
+            },
+            "start_token_id": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "suppress_tokens": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "task_token_id": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "type": {
+              "type": "string",
+              "const": "WhisperDecoder"
+            }
+          },
+          "required": [
+            "type",
+            "max_tokens",
+            "start_token_id",
+            "end_token_id",
+            "language_token_id",
+            "task_token_id",
+            "no_timestamps_token_id"
+          ]
+        },
+        {
+          "description": "Run the model iteratively with refinement (diffusion)",
+          "type": "object",
+          "properties": {
+            "num_steps": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "schedule": {
+              "$ref": "#/$defs/RefinementSchedule",
+              "default": {
+                "type": "Linear"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "IterativeRefinement"
+            }
+          },
+          "required": [
+            "type",
+            "num_steps"
+          ]
+        }
+      ]
+    },
+    "ExecutionTemplate": {
+      "description": "Main execution template enum - defines how a model should be executed.\n\nVariants are named by **format**, not by runtime implementation.",
+      "oneOf": [
+        {
+          "description": "ONNX model execution via ONNX Runtime",
+          "type": "object",
+          "properties": {
+            "model_file": {
+              "description": "Path to the ONNX model file (relative to bundle root)",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "Onnx"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "SafeTensors model execution via Candle runtime (pure Rust)",
+          "type": "object",
+          "properties": {
+            "architecture": {
+              "description": "Model architecture for routing to Rust implementation",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "config_file": {
+              "description": "Path to model configuration JSON",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "model_file": {
+              "description": "Path to the SafeTensors model file (relative to bundle root)",
+              "type": "string"
+            },
+            "tokenizer_file": {
+              "description": "Path to tokenizer JSON",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "type": {
+              "type": "string",
+              "const": "SafeTensors"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "CoreML model execution (Apple platforms)",
+          "type": "object",
+          "properties": {
+            "model_file": {
+              "description": "Path to the CoreML model file",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "CoreMl"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "TensorFlow Lite model execution (mobile)",
+          "type": "object",
+          "properties": {
+            "model_file": {
+              "description": "Path to the TFLite model file",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "TfLite"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "Legacy LiteRT-LM metadata; retained for serialization compatibility.",
+          "type": "object",
+          "properties": {
+            "context_length": {
+              "description": "Maximum context length (tokens); engine default when absent",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 1
+            },
+            "model_file": {
+              "description": "Path to the .litertlm model file (relative to bundle root)",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "LiteRtLm"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "Multi-model graph execution (DAG of models)",
+          "type": "object",
+          "properties": {
+            "config": {
+              "description": "Model-specific configuration",
+              "type": "object",
+              "additionalProperties": true,
+              "default": {}
+            },
+            "stages": {
+              "description": "Sequence of execution stages",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PipelineStage"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "ModelGraph"
+            }
+          },
+          "required": [
+            "type",
+            "stages"
+          ]
+        },
+        {
+          "description": "GGUF model execution for local LLMs",
+          "type": "object",
+          "properties": {
+            "chat_template": {
+              "description": "Path to chat template JSON file",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "context_length": {
+              "description": "Maximum context length (tokens)",
+              "type": "integer",
+              "format": "uint",
+              "default": 4096,
+              "minimum": 0
+            },
+            "generation_params": {
+              "description": "Per-model generation sampling parameters. When absent or when a\nfield is absent, the consuming strategy supplies its own defaults.\nUsed by codec TTS models (e.g. NeuTTS) that need specific sampling\nconfig for speech-token generation.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GenerationParams"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "model_file": {
+              "description": "Path to the GGUF model file",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "Gguf"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "GGML-format Whisper speech recognition, executed by whisper.cpp on the\nsame ggml the local LLM backend already links.\n\nDistinct from [`ExecutionTemplate::SafeTensors`] with\n`architecture: \"whisper\"`, which routes to the pure-Rust Candle\nimplementation. Both transcribe; they differ in weight format (GGML\nquantized vs F32 safetensors) and therefore in cost, which is the whole\nreason this variant exists.\n\nA bundle may also ship whisper.cpp's Core ML encoder beside the model\nfile: `model_file` with its extension and any `-qX_Y` tag replaced by\n`-encoder.mlmodelc` (`ggml-base.en-q5_1.bin` →\n`ggml-base.en-encoder.mlmodelc`). On iOS 16 and later, in builds with\nthe `coreml` feature (the `platform-ios` preset), the encoder then runs\nthrough Core ML and the decoder stays on ggml. Older iOS versions and\nother platforms ignore the file and keep the ggml encoder.",
+          "type": "object",
+          "properties": {
+            "audio_ctx": {
+              "description": "Encoder context in mel frames, where 1500 covers the full 30 s\nwindow. `0` (the default) means no truncation.\n\nTruncating is the largest single speed lever for live streaming,\nbut truncating too far makes the decoder emit repetition loops.\nMeasured on a Pixel 8 with `tiny.en` Q5_1: 500 is safe for a 5 s\nwindow and 2.8x faster than full context; 250 degenerates. So a\nmodel opts in here after its own quality check rather than\ninheriting a fast-but-fragile default.\n\nLeave it at `0` in a bundle that ships a Core ML encoder: that\nencoder only takes the full window, so a truncated context is\nrejected while it is active.",
+              "type": "integer",
+              "format": "uint32",
+              "default": 0,
+              "minimum": 0
+            },
+            "language": {
+              "description": "Language code to force (e.g. `\"en\"`). Absent means auto-detect.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model_file": {
+              "description": "Path to the GGML model file (relative to bundle root), e.g.\n`ggml-base.en-q5_1.bin`.",
+              "type": "string"
+            },
+            "translate": {
+              "description": "Translate into English instead of transcribing in the source\nlanguage.",
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "GgmlWhisper"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "GGUF speech recognition with the transcribe.cpp batch runtime.",
+          "type": "object",
+          "properties": {
+            "model_file": {
+              "description": "Path to the speech model GGUF relative to the bundle root.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "TranscribeCpp"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "Vision-language model execution for image+text LLM inputs.",
+          "type": "object",
+          "properties": {
+            "chat_template": {
+              "description": "Path to chat template JSON file.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "context_length": {
+              "description": "Maximum context length (tokens).",
+              "type": "integer",
+              "format": "uint",
+              "default": 4096,
+              "minimum": 0
+            },
+            "generation_params": {
+              "description": "Per-model generation sampling parameters.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GenerationParams"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "model_file": {
+              "description": "Path to the language model file (usually GGUF) relative to bundle root.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "VisionLanguage"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "Kitten TTS 2 execution through the pinned combined zzz CPU engine and\nquietly staged `libzzz_embed.a` (see `crates/zzz-sys`). Model\nweights and both voice JSONs are bundle files resolved like other\ntemplate paths.\n\nDistinct from the ONNX `KittenTTS-Nano` path: the zzz engine links\nthe pinned engine binary (feature `tts-zzz`) and takes the four\nassets directly, without phonemize preprocessing steps.",
+          "type": "object",
+          "properties": {
+            "accelerate": {
+              "description": "Accelerate waveform matrix products on macOS only.",
+              "type": "boolean",
+              "default": false
+            },
+            "decoder_file": {
+              "description": "S3 waveform-decoder GGUF, relative to bundle root.",
+              "type": "string",
+              "default": ""
+            },
+            "decoder_voice_file": {
+              "description": "S3 decoder voice JSON (`zzz.kitten_s3.voice.v1`), relative to\nbundle root.",
+              "type": "string",
+              "default": ""
+            },
+            "language": {
+              "description": "Forced language; the engine's PoC accepts prepared English only,\nso absent (its default) is also the correct value there.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "language_voice_file": {
+              "description": "Language-model voice JSON, relative to bundle root.",
+              "type": "string",
+              "default": ""
+            },
+            "max_tokens": {
+              "description": "Per-chunk speech token cap (0 = available LM-window room,\nsubject to the split-chunk runaway guard; explicit 1..=1023).",
+              "type": "integer",
+              "format": "uint32",
+              "default": 0,
+              "minimum": 0
+            },
+            "model_file": {
+              "description": "Language (speech-token) GGUF, relative to bundle root.",
+              "type": "string"
+            },
+            "seed": {
+              "description": "Waveform-stage seed; 0 is valid.",
+              "type": "integer",
+              "format": "uint64",
+              "default": 0,
+              "minimum": 0
+            },
+            "sentence_chunks": {
+              "description": "Emit each sentence separately; default engine packing stays enabled otherwise.",
+              "type": "boolean",
+              "default": false
+            },
+            "threads": {
+              "description": "Threads (0 = engine default of 4; explicit range 1..=64).",
+              "type": "integer",
+              "format": "uint32",
+              "default": 0,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "ZzzEmbed"
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "Phonon speech from one GGUF using the opt-in zzz CPU engine.\n\nVoices are embedded in the GGUF. Omitted options use native defaults;\ntemperature zero selects the loaded bundle's sampling default.",
+          "type": "object",
+          "properties": {
+            "language": {
+              "description": "Language code; absent selects the engine's English default.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "max_chunk_tokens": {
+              "description": "Positive text-token capacity; absent uses the engine default.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 1
+            },
+            "max_frames_per_chunk": {
+              "description": "Positive per-chunk frame capacity; absent uses the engine default.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 1
+            },
+            "model_file": {
+              "description": "GGUF path relative to the model bundle.",
+              "type": "string"
+            },
+            "seed": {
+              "description": "Utterance seed; zero is valid and absence uses the engine default.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "temperature": {
+              "description": "Nonnegative finite sampling temperature; zero selects the bundle default.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "ZzzPhonon"
+            },
+            "voice": {
+              "description": "Bundled voice name; absent lets the engine select its default.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "model_file"
+          ]
+        },
+        {
+          "description": "A decision model: scores one context against a closed list of\ncandidates in a single forward pass, without generating text.\n\nAccepts only an\n[`EnvelopeKind::ChoiceRequest`](crate::ir::EnvelopeKind::ChoiceRequest)\nthrough a batch run and answers with\n[`EnvelopeKind::ChoiceScores`](crate::ir::EnvelopeKind::ChoiceScores).\nThe scores are relative preferences among the offered candidates, not\ncalibrated probabilities of being correct.",
+          "type": "object",
+          "properties": {
+            "scorer": {
+              "description": "How the scorer encodes the request and which output holds the\ncandidate logits.",
+              "$ref": "#/$defs/ChoiceScorerSpec"
+            },
+            "type": {
+              "type": "string",
+              "const": "ChoiceScorer"
+            }
+          },
+          "required": [
+            "type",
+            "scorer"
+          ]
+        }
+      ]
+    },
+    "GenerationParams": {
+      "description": "Sampling parameters for GGUF generation. All fields optional so metadata\nonly needs to specify overrides; absent fields use strategy defaults.",
+      "type": "object",
+      "properties": {
+        "max_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "repetition_penalty": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "stop_sequences": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "temperature": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "top_k": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "top_p": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        }
+      }
+    },
+    "ImageNormalizePreset": {
+      "description": "Named per-channel normalization presets for vision inputs.",
+      "oneOf": [
+        {
+          "description": "ImageNet RGB normalization.",
+          "type": "string",
+          "const": "ImageNet"
+        },
+        {
+          "description": "OpenAI CLIP RGB normalization.",
+          "type": "string",
+          "const": "Clip"
+        },
+        {
+          "description": "SigLIP RGB normalization.",
+          "type": "string",
+          "const": "SigLip"
+        },
+        {
+          "description": "Custom per-channel normalization.",
+          "type": "object",
+          "properties": {
+            "Custom": {
+              "type": "object",
+              "properties": {
+                "mean": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "format": "float"
+                  }
+                },
+                "std": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "format": "float"
+                  }
+                }
+              },
+              "required": [
+                "mean",
+                "std"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Custom"
+          ]
+        }
+      ]
+    },
+    "ImageResizeMode": {
+      "description": "Aspect-ratio handling mode for `ImageResize`.",
+      "oneOf": [
+        {
+          "description": "Resize directly to the target dimensions.",
+          "type": "string",
+          "const": "Stretch"
+        },
+        {
+          "description": "Preserve aspect ratio and pad the remaining area.",
+          "type": "string",
+          "const": "Letterbox"
+        },
+        {
+          "description": "Preserve aspect ratio and center-crop the overflow.",
+          "type": "string",
+          "const": "Center"
+        }
+      ]
+    },
+    "ImageTensorLayout": {
+      "description": "Tensor layout emitted by `ImageDecode`.",
+      "oneOf": [
+        {
+          "description": "Batch, channels, height, width.",
+          "type": "string",
+          "const": "Nchw"
+        },
+        {
+          "description": "Batch, height, width, channels.",
+          "type": "string",
+          "const": "Nhwc"
+        }
+      ]
+    },
+    "InterpolationMethod": {
+      "description": "Interpolation method for image resizing",
+      "type": "string",
+      "enum": [
+        "Nearest",
+        "Bilinear",
+        "Bicubic"
+      ]
+    },
+    "MelScaleType": {
+      "description": "Mel frequency scale type for mel spectrogram preprocessing.\n\nDifferent models use different mel scale formulas. Using the wrong scale\nwill produce incorrect mel spectrograms and poor model performance.",
+      "oneOf": [
+        {
+          "description": "Slaney mel scale (used by Whisper, transformers.js, librosa default).\n\nFormula:\n- For freq < 1000 Hz: `mel = 3 * freq / 200`\n- For freq >= 1000 Hz: `mel = 15 + 27 * ln(freq / 1000) / ln(6.4)`",
+          "type": "string",
+          "const": "slaney"
+        },
+        {
+          "description": "HTK mel scale (used by older implementations, mel-spec library).\n\nFormula: `mel = 2595 * log10(1 + freq / 700)`",
+          "type": "string",
+          "const": "htk"
+        }
+      ]
+    },
+    "PhonemizerBackend": {
+      "description": "Phonemizer backend for text-to-phoneme conversion",
+      "oneOf": [
+        {
+          "description": "Legacy. ARPABET-based. May produce lower quality for models trained on Misaki/espeak IPA.",
+          "type": "string",
+          "const": "CmuDictionary"
+        },
+        {
+          "description": "Multi-language. Requires espeak-ng system installation.\nInstall with: `brew install espeak-ng` (macOS) or `apt-get install espeak-ng` (Linux)",
+          "type": "string",
+          "const": "EspeakNG"
+        },
+        {
+          "description": "Default. Pure Rust, no system dependencies. Recommended for all TTS models (Kokoro, KittenTTS).\nUses bundled JSON dictionaries (us_gold.json + us_silver.json)\nFalls back to rule-based G2P for out-of-vocabulary words",
+          "type": "string",
+          "const": "MisakiDictionary"
+        },
+        {
+          "description": "Hybrid dictionary + ONNX neural G2P fallback. No system dependencies.\nUses a ~274k word dictionary for fast lookup and a small ONNX model (~59MB)\nfor unknown words via CTC decoding.\nRequires `open-phonemizer.onnx` and `dictionary.json` in the model directory.",
+          "type": "string",
+          "const": "OpenPhonemizer"
+        }
+      ]
+    },
+    "PipelineStage": {
+      "description": "A single stage in a pipeline execution",
+      "type": "object",
+      "properties": {
+        "config": {
+          "description": "Optional stage-specific configuration",
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
+        },
+        "execution_mode": {
+          "description": "Execution mode for this stage",
+          "$ref": "#/$defs/ExecutionMode",
+          "default": {
+            "type": "SingleShot"
+          }
+        },
+        "inputs": {
+          "description": "Input tensor names expected by this stage",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "model_file": {
+          "description": "Path to ONNX model file for this stage",
+          "type": "string"
+        },
+        "name": {
+          "description": "Stage name (e.g., \"encoder\", \"decoder\", \"vocoder\")",
+          "type": "string"
+        },
+        "outputs": {
+          "description": "Output tensor names produced by this stage",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name",
+        "model_file",
+        "inputs",
+        "outputs"
+      ]
+    },
+    "PostprocessingStep": {
+      "description": "Postprocessing step applied after model execution",
+      "oneOf": [
+        {
+          "description": "Decode BPE tokens to text\n\nUse for: Language models, ASR models (Whisper)",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "BPEDecode"
+            },
+            "vocab_file": {
+              "description": "Path to vocabulary file (same as used in tokenization)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "vocab_file"
+          ]
+        },
+        {
+          "description": "Apply argmax to get class index or token ID\n\nUse for: Classifiers, greedy decoding",
+          "type": "object",
+          "properties": {
+            "dim": {
+              "description": "Dimension to apply argmax over (default: last dimension)",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "default": null,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "Argmax"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Apply softmax to get probabilities\n\nUse for: Classifiers, probability distributions",
+          "type": "object",
+          "properties": {
+            "dim": {
+              "description": "Dimension to apply softmax over (default: last dimension)",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "default": null,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "Softmax"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Get top-K predictions with scores\n\nUse for: Multi-class classification, recommendation systems",
+          "type": "object",
+          "properties": {
+            "dim": {
+              "description": "Dimension to apply top-k over (default: last dimension)",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "default": null,
+              "minimum": 0
+            },
+            "k": {
+              "description": "Number of top predictions to return",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "TopK"
+            }
+          },
+          "required": [
+            "type",
+            "k"
+          ]
+        },
+        {
+          "description": "Apply threshold to convert probabilities to binary predictions\n\nUse for: Binary classification, object detection confidence filtering",
+          "type": "object",
+          "properties": {
+            "return_indices": {
+              "description": "Whether to return indices (true) or binary mask (false)",
+              "type": "boolean",
+              "default": false
+            },
+            "threshold": {
+              "description": "Threshold value (0.0-1.0)",
+              "type": "number",
+              "format": "float"
+            },
+            "type": {
+              "type": "string",
+              "const": "Threshold"
+            }
+          },
+          "required": [
+            "type",
+            "threshold"
+          ]
+        },
+        {
+          "description": "Apply temperature sampling for token generation\n\nUse for: Creative text generation",
+          "type": "object",
+          "properties": {
+            "temperature": {
+              "description": "Temperature value (higher = more random, lower = more deterministic)",
+              "type": "number",
+              "format": "float"
+            },
+            "top_k": {
+              "description": "Optional: Top-k filtering",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "default": null,
+              "minimum": 0
+            },
+            "top_p": {
+              "description": "Optional: Top-p (nucleus) filtering",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float",
+              "default": null
+            },
+            "type": {
+              "type": "string",
+              "const": "TemperatureSample"
+            }
+          },
+          "required": [
+            "type",
+            "temperature"
+          ]
+        },
+        {
+          "description": "Denormalize tensor values (inverse of Normalize)\n\nUse for: Image generation, reversing preprocessing",
+          "type": "object",
+          "properties": {
+            "mean": {
+              "description": "Mean values used in normalization",
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "float"
+              }
+            },
+            "std": {
+              "description": "Std values used in normalization",
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "float"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "Denormalize"
+            }
+          },
+          "required": [
+            "type",
+            "mean",
+            "std"
+          ]
+        },
+        {
+          "description": "Mean pooling over token embeddings to get sentence embedding\n\nUse for: Sentence transformers (BERT, DistilBERT, all-MiniLM)",
+          "type": "object",
+          "properties": {
+            "dim": {
+              "description": "Dimension to pool over (default: 1, the sequence dimension)",
+              "type": "integer",
+              "format": "uint",
+              "default": 1,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "MeanPool"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Scale each vector along the last axis to unit length (L2 norm of 1)\n\nUse for: Sentence embeddings compared by cosine similarity, after\n`MeanPool` (sentence-transformers' `normalize_embeddings=True`)",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "L2Normalize"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "CTC (Connectionist Temporal Classification) decoding for ASR\n\nUse for: Wav2Vec2, Hubert, other CTC-based ASR models",
+          "type": "object",
+          "properties": {
+            "blank_index": {
+              "description": "Blank token index (usually 0)",
+              "type": "integer",
+              "format": "uint",
+              "default": 0,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "CTCDecode"
+            },
+            "vocab_file": {
+              "description": "Path to vocabulary file (character or word-level)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "vocab_file"
+          ]
+        },
+        {
+          "description": "Convert TTS waveform output to audio bytes\n\nUse for: TTS models (KittenTTS, Piper) that output float32 waveforms",
+          "type": "object",
+          "properties": {
+            "apply_postprocessing": {
+              "description": "Whether to apply postprocessing (normalization, silence trimming)",
+              "type": "boolean",
+              "default": true
+            },
+            "sample_rate": {
+              "description": "Output sample rate in Hz",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "trim_trailing_silence": {
+              "description": "Whether to trim trailing near-silence from the waveform (default: false)",
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "TTSAudioEncode"
+            }
+          },
+          "required": [
+            "type",
+            "sample_rate"
+          ]
+        },
+        {
+          "description": "Decode Whisper token IDs to text using HuggingFace tokenizer\n\nUse for: Whisper ASR models with HuggingFace tokenizer format",
+          "type": "object",
+          "properties": {
+            "tokenizer_file": {
+              "description": "Path to tokenizer.json file (HuggingFace format)",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "WhisperDecode"
+            }
+          },
+          "required": [
+            "type",
+            "tokenizer_file"
+          ]
+        },
+        {
+          "description": "Decode LLM speech token output to audio via an ONNX codec decoder\n\nUse for: Codec-based TTS models (NeuTTS, MARS5, F5-TTS)",
+          "type": "object",
+          "properties": {
+            "apply_postprocessing": {
+              "description": "Whether to apply postprocessing (normalization, silence trimming)",
+              "type": "boolean",
+              "default": true
+            },
+            "decoder_model": {
+              "description": "Path to the ONNX codec decoder model (relative to bundle root)",
+              "type": "string"
+            },
+            "sample_rate": {
+              "description": "Output sample rate in Hz",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "token_pattern": {
+              "description": "Regex pattern to extract speech token IDs from LLM output text",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "CodecDecode"
+            }
+          },
+          "required": [
+            "type",
+            "decoder_model",
+            "sample_rate",
+            "token_pattern"
+          ]
+        }
+      ]
+    },
+    "PreprocessingStep": {
+      "description": "Preprocessing step applied before model execution",
+      "oneOf": [
+        {
+          "description": "Convert audio to mel spectrogram\n\nUse for: ASR models (Whisper), audio classifiers\n\n# Presets\n\nInstead of specifying individual parameters, you can use a preset:\n```json\n{ \"type\": \"MelSpectrogram\", \"preset\": \"whisper\" }\n```\n\nAvailable presets: `whisper`, `whisper-large`",
+          "type": "object",
+          "properties": {
+            "fft_size": {
+              "description": "FFT window size (default: 400)",
+              "type": "integer",
+              "format": "uint",
+              "default": 400,
+              "minimum": 0
+            },
+            "hop_length": {
+              "description": "Hop length between frames (default: 160)",
+              "type": "integer",
+              "format": "uint",
+              "default": 160,
+              "minimum": 0
+            },
+            "max_frames": {
+              "description": "Maximum number of output frames (default: 3000 for 30 seconds)",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "default": 3000,
+              "minimum": 0
+            },
+            "mel_scale": {
+              "description": "Mel frequency scale (default: Slaney)",
+              "$ref": "#/$defs/MelScaleType",
+              "default": "slaney"
+            },
+            "n_mels": {
+              "description": "Number of mel frequency bins (default: 80)",
+              "type": "integer",
+              "format": "uint",
+              "default": 80,
+              "minimum": 0
+            },
+            "preset": {
+              "description": "Optional: Use a preset configuration (overrides other fields)\nAvailable: \"whisper\", \"whisper-large\"",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "sample_rate": {
+              "description": "Audio sample rate (Hz) (default: 16000)",
+              "type": "integer",
+              "format": "uint32",
+              "default": 16000,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "MelSpectrogram"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Tokenize text using a vocabulary file\n\nUse for: Language models, text classifiers",
+          "type": "object",
+          "properties": {
+            "add_special_tokens": {
+              "description": "Wrap the text in the special tokens the tokenizer's post-processor\ndefines, such as `<bos>`/`<eos>` or `[CLS]`/`[SEP]` (default:\nfalse). Truncation to `max_length` keeps the closing ones.",
+              "type": "boolean"
+            },
+            "max_length": {
+              "description": "Optional: Maximum sequence length",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "default": null,
+              "minimum": 0
+            },
+            "tokenizer_type": {
+              "description": "Type of tokenizer (BPE, WordPiece, SentencePiece)",
+              "$ref": "#/$defs/TokenizerType"
+            },
+            "type": {
+              "type": "string",
+              "const": "Tokenize"
+            },
+            "vocab_file": {
+              "description": "Path to vocabulary file (relative to bundle root)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "vocab_file",
+            "tokenizer_type"
+          ]
+        },
+        {
+          "description": "Normalize tensor values\n\nUse for: Image models (ResNet, CLIP), any model with standardized inputs",
+          "type": "object",
+          "properties": {
+            "mean": {
+              "description": "Mean values for normalization (per channel)",
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "float"
+              }
+            },
+            "std": {
+              "description": "Standard deviation values (per channel)",
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "float"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "Normalize"
+            }
+          },
+          "required": [
+            "type",
+            "mean",
+            "std"
+          ]
+        },
+        {
+          "description": "Resize image to target dimensions\n\nUse for: Image classifiers, vision models",
+          "type": "object",
+          "properties": {
+            "height": {
+              "description": "Target height",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "interpolation": {
+              "description": "Interpolation method",
+              "$ref": "#/$defs/InterpolationMethod",
+              "default": "Bilinear"
+            },
+            "type": {
+              "type": "string",
+              "const": "Resize"
+            },
+            "width": {
+              "description": "Target width",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "width",
+            "height"
+          ]
+        },
+        {
+          "description": "Resize an image tensor with explicit aspect-ratio policy.\n\nUse for: Vision models that need deterministic stretch, letterbox, or\ncenter-crop resizing after `ImageDecode`.",
+          "type": "object",
+          "properties": {
+            "fill": {
+              "description": "Letterbox fill color in normalized channel values.",
+              "type": "array",
+              "default": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "items": {
+                "type": "number",
+                "format": "float"
+              }
+            },
+            "height": {
+              "description": "Target height.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "interpolation": {
+              "description": "Interpolation method.",
+              "$ref": "#/$defs/InterpolationMethod",
+              "default": "Bilinear"
+            },
+            "layout": {
+              "description": "Input/output tensor layout.",
+              "$ref": "#/$defs/ImageTensorLayout",
+              "default": "Nchw"
+            },
+            "mode": {
+              "description": "Aspect-ratio handling mode.",
+              "$ref": "#/$defs/ImageResizeMode",
+              "default": "Stretch"
+            },
+            "type": {
+              "type": "string",
+              "const": "ImageResize"
+            },
+            "width": {
+              "description": "Target width.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "width",
+            "height"
+          ]
+        },
+        {
+          "description": "Normalize an image tensor with a known vision-model preset.\n\nUse for: ImageNet classifiers, CLIP/SigLIP encoders, and VLM\npreprocessors that require per-channel mean/std normalization.",
+          "type": "object",
+          "properties": {
+            "layout": {
+              "description": "Tensor layout to use when locating the channel axis.",
+              "$ref": "#/$defs/ImageTensorLayout",
+              "default": "Nchw"
+            },
+            "preset": {
+              "description": "Normalization preset or custom per-channel values.",
+              "$ref": "#/$defs/ImageNormalizePreset",
+              "default": "ImageNet"
+            },
+            "type": {
+              "type": "string",
+              "const": "ImageNormalize"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Center crop image to target dimensions\n\nUse for: Image classifiers (ResNet, EfficientNet) that need centered crops",
+          "type": "object",
+          "properties": {
+            "height": {
+              "description": "Target height",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "CenterCrop"
+            },
+            "width": {
+              "description": "Target width",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "width",
+            "height"
+          ]
+        },
+        {
+          "description": "Convert audio bytes to PCM samples\n\nUse for: Audio models that need raw PCM input",
+          "type": "object",
+          "properties": {
+            "channels": {
+              "description": "Number of channels (1 = mono, 2 = stereo)",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "sample_rate": {
+              "description": "Target sample rate (Hz)",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "AudioDecode"
+            }
+          },
+          "required": [
+            "type",
+            "sample_rate",
+            "channels"
+          ]
+        },
+        {
+          "description": "Decode an image envelope into a float tensor in [0, 1].\n\nUse for: Image classifiers and vision-language models that need\nencoded PNG/JPEG/WebP bytes converted before resize/normalize steps.",
+          "type": "object",
+          "properties": {
+            "channels": {
+              "description": "Output channel count. Supported: 1 (grayscale) or 3 (RGB).",
+              "type": "integer",
+              "format": "uint",
+              "default": 3,
+              "minimum": 0
+            },
+            "layout": {
+              "description": "Output tensor layout.",
+              "$ref": "#/$defs/ImageTensorLayout",
+              "default": "Nchw"
+            },
+            "type": {
+              "type": "string",
+              "const": "ImageDecode"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Ingress an image envelope into a float tensor in [0, 1].\n\nUse for: image classifiers and vision-language models that accept either\nencoded PNG/JPEG/WebP bytes or raw camera/canvas frames.",
+          "type": "object",
+          "properties": {
+            "channels": {
+              "description": "Output channel count. Supported: 1 (grayscale) or 3 (RGB).",
+              "type": "integer",
+              "format": "uint",
+              "default": 3,
+              "minimum": 0
+            },
+            "layout": {
+              "description": "Output tensor layout.",
+              "$ref": "#/$defs/ImageTensorLayout",
+              "default": "Nchw"
+            },
+            "type": {
+              "type": "string",
+              "const": "ImageIngress"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reshape tensor to target dimensions\n\nUse for: Converting flat embeddings to multi-dimensional tensors",
+          "type": "object",
+          "properties": {
+            "shape": {
+              "description": "Target shape (e.g., [1, 1, 28, 28] for MNIST)",
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "Reshape"
+            }
+          },
+          "required": [
+            "type",
+            "shape"
+          ]
+        },
+        {
+          "description": "Convert text to raw IPA phoneme strings without token-ID mapping\n\nUse for: LLM-based TTS models (NeuTTS) that inject phonemes into text prompts",
+          "type": "object",
+          "properties": {
+            "backend": {
+              "description": "Phonemization backend to use (default: MisakiDictionary)",
+              "$ref": "#/$defs/PhonemizerBackend",
+              "default": "MisakiDictionary"
+            },
+            "language": {
+              "description": "Language code (e.g., \"en-us\")",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "type": {
+              "type": "string",
+              "const": "PhonemeRaw"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Phonemize text to IPA symbols for TTS\n\nUse for: TTS models (KittenTTS, Piper, Kokoro) that require phoneme input",
+          "type": "object",
+          "properties": {
+            "add_padding": {
+              "description": "Whether to add padding tokens at start/end (default: true)",
+              "type": "boolean",
+              "default": true
+            },
+            "backend": {
+              "description": "Phonemization backend to use (default: MisakiDictionary)",
+              "$ref": "#/$defs/PhonemizerBackend",
+              "default": "MisakiDictionary"
+            },
+            "dict_file": {
+              "description": "Path to dictionary file (cmudict.dict for CMU, not needed for EspeakNG)\nIf not specified, will try to load from default locations (CMU only)",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "language": {
+              "description": "Language code for espeak-ng (e.g., \"en-us\", \"en-gb\")\nOnly used when backend is EspeakNG",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "normalize_text": {
+              "description": "Whether to normalize text before phonemization (default: false)\nApplies text cleanup (quotes, abbreviations, etc.) before phonemization",
+              "type": "boolean",
+              "default": false
+            },
+            "silence_tokens": {
+              "description": "Number of silence tokens to prepend before speech onset (default: None/0).\nHelps smooth plosive-initial words (e.g., \"b\", \"p\", \"t\" sounds).\nUses token ID 30 (Kokoro silence token).",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint8",
+              "default": null,
+              "maximum": 255,
+              "minimum": 0
+            },
+            "tokens_file": {
+              "description": "Path to tokens.txt or vocab file (maps IPA symbols to token IDs)",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "Phonemize"
+            }
+          },
+          "required": [
+            "type",
+            "tokens_file"
+          ]
+        }
+      ]
+    },
+    "RefinementSchedule": {
+      "description": "Schedule for iterative refinement (diffusion models)",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Linear"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Cosine"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "timesteps": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "float"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "Custom"
+            }
+          },
+          "required": [
+            "type",
+            "timesteps"
+          ]
+        }
+      ]
+    },
+    "TokenizerType": {
+      "description": "Tokenizer type for text preprocessing",
+      "oneOf": [
+        {
+          "description": "Byte-Pair Encoding (GPT-2, GPT-3, Whisper)",
+          "type": "string",
+          "const": "BPE"
+        },
+        {
+          "description": "WordPiece (BERT, DistilBERT)",
+          "type": "string",
+          "const": "WordPiece"
+        },
+        {
+          "description": "SentencePiece (T5, ALBERT, XLNet)",
+          "type": "string",
+          "const": "SentencePiece"
+        }
+      ]
+    },
+    "VisionEncoderConfig": {
+      "description": "Optional sibling vision encoder declaration in `model_metadata.json`.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "Sibling mmproj / vision encoder file, relative to bundle root.",
+          "type": "string"
+        },
+        "image_size": {
+          "description": "Square image size expected by the encoder.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "max_image_tokens": {
+          "description": "Optional cap on how many tokens one image may become. The encoder\nscales larger images down to fit; without a cap its own limit\napplies, and native-resolution encoders (LFM3-VL) turn one photo into\nthousands of tokens.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "patch_size": {
+          "description": "Optional patch size for patch-count/capability planning.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "preprocessing_preset": {
+          "description": "Named preprocessing preset for the encoder.",
+          "$ref": "#/$defs/VisionPreprocessingPreset"
+        }
+      },
+      "required": [
+        "file",
+        "preprocessing_preset",
+        "image_size"
+      ]
+    },
+    "VisionPreprocessingPreset": {
+      "description": "Named vision preprocessing preset used by sibling vision encoders.",
+      "oneOf": [
+        {
+          "description": "Gemma 3 / SigLIP-style image preprocessing.",
+          "type": "string",
+          "const": "gemma3_vision"
+        },
+        {
+          "description": "Gemma 4 image preprocessing.",
+          "type": "string",
+          "const": "gemma4_vision"
+        },
+        {
+          "description": "CLIP ViT-style preprocessing.",
+          "type": "string",
+          "const": "clip_vit"
+        },
+        {
+          "description": "SigLIP-style preprocessing.",
+          "type": "string",
+          "const": "siglip"
+        }
+      ]
+    },
+    "VoiceConfig": {
+      "description": "Complete voice configuration for a TTS model.\n\nThis struct describes all available voices for a TTS model,\nincluding how they are stored and which one is the default.\n\nExample:\n```json\n{\n  \"format\": \"embedded\",\n  \"file\": \"voices.bin\",\n  \"loader\": \"binary_f32_256\",\n  \"default\": \"af_bella\",\n  \"selection_strategy\": \"FixedIndex\",\n  \"catalog\": [\n    {\"id\": \"af_bella\", \"name\": \"Bella\", \"gender\": \"female\", \"language\": \"en-US\", \"index\": 0}\n  ]\n}\n```",
+      "type": "object",
+      "properties": {
+        "catalog": {
+          "description": "Voice catalog with metadata",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VoiceInfo"
+          }
+        },
+        "default": {
+          "description": "Default voice ID (used when no voice specified)",
+          "type": "string"
+        },
+        "selection_strategy": {
+          "description": "How voice embeddings are selected at inference time.\n\nDefaults to `FixedIndex` if not specified (backwards compatible).",
+          "$ref": "#/$defs/VoiceSelectionStrategy"
+        }
+      },
+      "oneOf": [
+        {
+          "description": "Voices embedded in single file (Kokoro, KittenTTS)\n\nExample:\n```json\n{\n  \"format\": \"embedded\",\n  \"file\": \"voices.bin\",\n  \"loader\": \"binary_f32_256\"\n}\n```",
+          "type": "object",
+          "properties": {
+            "file": {
+              "description": "Path to voice embedding file (relative to bundle root)",
+              "type": "string"
+            },
+            "format": {
+              "type": "string",
+              "const": "embedded"
+            },
+            "loader": {
+              "description": "Loader type for parsing the file",
+              "$ref": "#/$defs/VoiceLoader"
+            }
+          },
+          "required": [
+            "format",
+            "file",
+            "loader"
+          ]
+        },
+        {
+          "description": "Each voice is a separate model file (Piper)\n\nExample:\n```json\n{\n  \"format\": \"per_model\",\n  \"voice_dir\": \"voices/\",\n  \"pattern\": \"{voice_id}.onnx\"\n}\n```",
+          "type": "object",
+          "properties": {
+            "format": {
+              "type": "string",
+              "const": "per_model"
+            },
+            "pattern": {
+              "description": "File pattern (e.g., \"{voice_id}.onnx\")",
+              "type": "string"
+            },
+            "voice_dir": {
+              "description": "Directory containing voice model files",
+              "type": "string"
+            }
+          },
+          "required": [
+            "format",
+            "voice_dir",
+            "pattern"
+          ]
+        },
+        {
+          "description": "Pre-encoded codec tokens for codec-based TTS (NeuTTS, MARS5)\n\nExample:\n```json\n{\n  \"format\": \"precomputed_codes\",\n  \"codes_dir\": \"voices/\",\n  \"codes_pattern\": \"{voice_id}.bin\",\n  \"transcript_dir\": \"voices/\",\n  \"transcript_pattern\": \"{voice_id}.txt\"\n}\n```",
+          "type": "object",
+          "properties": {
+            "codes_dir": {
+              "description": "Directory containing binary code files",
+              "type": "string"
+            },
+            "codes_pattern": {
+              "description": "File pattern (e.g., \"{voice_id}.bin\")",
+              "type": "string"
+            },
+            "format": {
+              "type": "string",
+              "const": "precomputed_codes"
+            },
+            "transcript_dir": {
+              "description": "Directory containing reference transcript files",
+              "type": "string"
+            },
+            "transcript_pattern": {
+              "description": "File pattern (e.g., \"{voice_id}.txt\")",
+              "type": "string"
+            }
+          },
+          "required": [
+            "format",
+            "codes_dir",
+            "codes_pattern",
+            "transcript_dir",
+            "transcript_pattern"
+          ]
+        },
+        {
+          "description": "Voice cloning from reference audio (Chatterbox, future)\n\nExample:\n```json\n{\n  \"format\": \"cloning\",\n  \"encoder_model\": \"voice_encoder.onnx\",\n  \"min_audio_seconds\": 3.0,\n  \"max_audio_seconds\": 30.0\n}\n```",
+          "type": "object",
+          "properties": {
+            "encoder_model": {
+              "description": "Voice encoder model file",
+              "type": "string"
+            },
+            "format": {
+              "type": "string",
+              "const": "cloning"
+            },
+            "max_audio_seconds": {
+              "description": "Maximum reference audio duration (seconds)",
+              "type": "number",
+              "format": "float"
+            },
+            "min_audio_seconds": {
+              "description": "Minimum reference audio duration (seconds)",
+              "type": "number",
+              "format": "float"
+            }
+          },
+          "required": [
+            "format",
+            "encoder_model",
+            "min_audio_seconds",
+            "max_audio_seconds"
+          ]
+        }
+      ],
+      "required": [
+        "default",
+        "catalog"
+      ]
+    },
+    "VoiceInfo": {
+      "description": "Voice catalog entry with rich metadata.\n\nEach voice in a TTS model has an entry describing its properties.",
+      "type": "object",
+      "properties": {
+        "gender": {
+          "description": "Gender: \"male\", \"female\", \"neutral\"",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Unique identifier (used in API calls, e.g., \"af_bella\")",
+          "type": "string"
+        },
+        "index": {
+          "description": "Index in embedding file (for embedded format)",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "language": {
+          "description": "BCP-47 language tag (e.g., \"en-US\", \"ja-JP\")",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Human-readable display name (e.g., \"Bella\")",
+          "type": "string"
+        },
+        "preview_url": {
+          "description": "Preview audio URL (optional, for UI)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "style": {
+          "description": "Optional style descriptor (e.g., \"neutral\", \"cheerful\", \"professional\")",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ]
+    },
+    "VoiceLoader": {
+      "description": "Voice embedding loader type.\n\nSpecifies how to parse the voice embedding file.",
+      "oneOf": [
+        {
+          "description": "Binary f32 embeddings, 256 dimensions\n\nUsed by: KittenTTS v0.1, Kokoro\nFormat: Contiguous f32 little-endian arrays, 1024 bytes per voice",
+          "type": "string",
+          "const": "binary_f32_256"
+        },
+        {
+          "description": "NumPy .npz archive\n\nUsed by: KittenTTS v0.2\nFormat: ZIP archive with NumPy arrays",
+          "type": "string",
+          "const": "numpy_npz"
+        },
+        {
+          "description": "JSON with base64-encoded embeddings (future)",
+          "type": "string",
+          "const": "json_base64"
+        }
+      ]
+    },
+    "VoiceSelectionStrategy": {
+      "description": "Strategy for selecting voice embeddings at inference time.\n\nDifferent TTS models use different voice selection mechanisms:\n- KittenTTS: Select by fixed catalog index\n- Kokoro: Select from voicepack by phoneme token count",
+      "oneOf": [
+        {
+          "description": "Select voice by catalog index (default).\n\nUsed by: KittenTTS and other models with simple voice catalogs.\nThe voice embedding is loaded at the catalog entry's fixed index.",
+          "type": "string",
+          "const": "FixedIndex"
+        },
+        {
+          "description": "Select voice embedding slice by phoneme token count.\n\nUsed by: Kokoro-style voicepacks (3D arrays, shape `[510, 1, 256]`).\nThe style vector is indexed by: `pack[min(max(token_count - 2, 0), 509)]`.",
+          "type": "string",
+          "const": "TokenLength"
+        }
+      ]
+    }
+  }
+}

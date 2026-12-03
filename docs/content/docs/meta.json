@@ -1,0 +1,15 @@
+{
+  "pages": [
+    "---[Book]Introduction---",
+    "introduction",
+    "quickstart",
+    "---[BookOpen]Guides---",
+    "...guides",
+    "---[Puzzle]Integration---",
+    "...(integration)",
+    "---[Cog]Concepts---",
+    "...concepts",
+    "---[Terminal]CLI---",
+    "...cli"
+  ]
+}

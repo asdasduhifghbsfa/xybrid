@@ -1,0 +1,160 @@
+# GATE 5 — xybrid-bolt (BoltFFI: Swift/Kotlin/Java/C#/WASM bindings).
+#
+# This is the "other hard crate" the evaluation flagged. Bazel can build the
+# RUST ARTIFACTS — the cdylib (.so/.dylib) and the staticlib (.a) — straight
+# from @crates, no build.rs involved. What Bazel does NOT own here is the
+# `boltffi pack` step: it packages the xcframework/aar and generates their
+# language sources. BoltFFI 0.29 does, however, generate the native ABI wrappers
+# while compiling the Rust crate. Bazel therefore mirrors the expansion
+# environment that `boltffi pack` passes to Cargo; without it only the small
+# Bolt runtime ABI is exported.
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_rs//rs:rust_shared_library.bzl", "rust_shared_library")
+load("@rules_rs//rs:rust_static_library.bzl", "rust_static_library")
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@xybrid_version//:version.bzl", "XYBRID_VERSION")
+
+# //xtask:xtask_test checks the package name `cargo xtask build-ffi` passes to
+# cargo against this manifest.
+exports_files(["Cargo.toml"])
+
+_BOLTFFI_EXPANSION_ENV = {
+    "BOLTFFI_BINDING_EXPANSION": "1",
+    "BOLTFFI_BINDING_EXPANSION_ROOT": "$${pwd}/crates/xybrid-bolt",
+    "BOLTFFI_BINDING_EXPANSION_SOURCE": "$${pwd}/crates/xybrid-bolt/src/lib.rs",
+    "BOLTFFI_BINDING_EXPANSION_SURFACE": "native",
+    "BOLTFFI_BINDING_METADATA_FEATURES": "default",
+    # rules_rust derives CARGO_PKG_NAME from the Bazel target name. BoltFFI
+    # uses the Cargo package name as the exported-symbol prefix.
+    "CARGO_PKG_NAME": "xybrid_bolt",
+}
+
+_BOLTFFI_EXPANSION_FLAGS = [
+    "--cfg",
+    "boltffi_binding_expansion",
+]
+
+# cdylib — libxybrid_bolt.{so,dylib}
+#
+# GATE 8 (android): this ONE rustc link replaces boltffi pack's second `-shared`
+# relink + the patchelf --add-needed fixup. The flags are stated AT LINK TIME:
+#   -l:libc++_static.a, -l:libc++abi.a
+#                           -> the C++ runtime, linked statically (see below)
+#   -llog                   -> android liblog (matches the relink's -llog)
+#   -z,max-page-size=16384  -> 16KB page alignment; must come after the NDK
+#                              toolchain's hardcoded 4096 (last -z wins with lld)
+# The Kotlin AAR links its generated JNI layer against the staticlib target
+# below, so on android this cdylib ships only in the Unity package.
+rust_shared_library(
+    name = "xybrid_bolt_cdylib",
+    version = XYBRID_VERSION,
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "xybrid_bolt",
+    edition = "2021",
+    # rules_rust hands cdylibs the cc toolchain's DYNAMIC C++ runtime by default
+    # (rustc.bzl: `if crate_type in ["dylib", "cdylib"] and linkage != "static"`),
+    # which put libc++.so.1 / libc++abi.so.1 / libunwind.so.1 in DT_NEEDED on
+    # linux. The hermetic toolchain ships no such shared objects, so the link only
+    # resolved inside the build container and the plugin failed to load anywhere
+    # else — Unity Editor CI caught it as
+    #   DllNotFoundException : libc++.so.1: cannot open shared object file
+    # "static" selects static_runtime_lib, the runtime the CLI binary already
+    # gets, which is why executables were never affected.
+    #
+    # LINUX ONLY. On android "static" selects every archive in the NDK sysroot,
+    # bionic's libc.a / libm.a / libdl.a included, which gives the .so its own
+    # libc and allocator (scudo) inside the app's process; the Unity verifier
+    # (tools/scripts/verify_unity_android_natives.py) rejects that. Android
+    # keeps the dynamic default for bionic and links just the C++ runtime
+    # statically, below. Windows is left on the default too — its cdylib is
+    # already proven clean by the PE import audit, via the static trio in
+    # :win_cxx_runtime.
+    cc_runtime_linkage = select({
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": "static",
+        "//conditions:default": "dynamic",
+    }),
+    crate_features = ["default"] + select({
+        # Speech: identical at every tts-zzz forwarder (bazel/zzz/BUILD.bazel).
+        "//bazel/zzz:android_without_slice": [],
+        "//:tts_zzz_enabled": ["tts-zzz"],
+        "//conditions:default": [],
+    }),
+    rustc_env = _BOLTFFI_EXPANSION_ENV,
+    rustc_flags = _BOLTFFI_EXPANSION_FLAGS + select({
+        "@platforms//os:android": [
+            # The C++ runtime is linked statically. Unity's GameActivity
+            # packages its own libc++_shared.so, from whatever NDK the editor
+            # uses (r23b up to Unity 6000.0.37, which lacks symbols an r27
+            # build linked against libc++_shared.so imports), and Gradle
+            # refuses two copies at one path.
+            # Static libc++ stays private to this .so: rustc's cdylib version
+            # script exports only the Bolt C ABI, and libonnxruntime.so already
+            # carries its own static libc++. On android this cdylib ships only
+            # in the Unity package (the AAR links the staticlib below with the
+            # NDK's libc++_shared.so). lld resolves archives order-independently,
+            # so their place on the link line does not matter.
+            "-Clink-arg=-l:libc++_static.a",
+            "-Clink-arg=-l:libc++abi.a",
+            "-Clink-arg=-llog",
+            "-Clink-arg=-Wl,-z,max-page-size=16384",
+            # Strip the symtab at link time (keeps dynsym — the JNI/dlopen
+            # exports). Replaces the pipeline's post-hoc llvm-strip.
+            "-Cstrip=symbols",
+        ],
+        "//conditions:default": [],
+    }),
+    # Windows (GNU/MinGW) cdylib: the hermetic toolchain links libc++ into
+    # EXECUTABLES by default (the CLI .exe links clean — xybrid-cli needs no
+    # windows linkopts) but NOT into a -shared cdylib, so llama.cpp's C++
+    # (libllama.a / libwrapper_cc.a) leaves __cxa_* / std::* undefined at the
+    # final link. :win_cxx_runtime hands the link the same static libc++/abi/
+    # unwind trio the llama tool exes get (//BUILD.bazel:200) — self-contained
+    # in the DLL (Bolt's boundary is C ABI, no C++ objects cross it). A
+    # cc_library dep, NOT compile_data: compile_data perturbs the crate's source
+    # staging and breaks boltffi's macro source-scan on RBE, and lld resolves
+    # the archives order-independently so no link-order plumbing is needed.
+    deps = all_crate_deps(normal = True) + select({
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-gnu": [":win_cxx_runtime"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# Static C++ runtime trio for the windows-gnu cdylib link (see the cdylib's
+# deps note). Windows-target-built by the hermetic llvm (it compiles its
+# runtimes per target); the srcs select keeps it an empty no-op under every
+# other config so a package-wide build elsewhere never demands the win archives.
+cc_library(
+    name = "win_cxx_runtime",
+    srcs = select({
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-gnu": [
+            "@llvm//runtimes/libcxx:libcxx.static",
+            "@llvm//runtimes/libcxx:libcxxabi.static",
+            "@llvm//runtimes/libunwind:libunwind.static",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# staticlib — libxybrid_bolt.a (what `boltffi pack` relinks into the xcframework/aar)
+rust_static_library(
+    name = "xybrid_bolt_staticlib",
+    version = XYBRID_VERSION,
+    # JNI glue references every public Bolt C symbol indirectly from C. Mark
+    # the archive always-link so Bazel mirrors boltffi's --whole-archive link
+    # and does not discard entry points before the generated wrappers use them.
+    alwayslink = True,
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "xybrid_bolt",
+    edition = "2021",
+    crate_features = ["default"] + select({
+        # Speech: identical at every tts-zzz forwarder (bazel/zzz/BUILD.bazel).
+        "//bazel/zzz:android_without_slice": [],
+        "//:tts_zzz_enabled": ["tts-zzz"],
+        "//conditions:default": [],
+    }),
+    rustc_env = _BOLTFFI_EXPANSION_ENV,
+    rustc_flags = _BOLTFFI_EXPANSION_FLAGS,
+    deps = all_crate_deps(normal = True),
+    visibility = ["//visibility:public"],
+)

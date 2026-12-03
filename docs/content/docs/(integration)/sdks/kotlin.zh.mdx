@@ -1,0 +1,101 @@
+---
+title: Kotlin
+description: Kotlin SDK 模式与高级用法
+---
+
+Kotlin SDK（`ai.xybrid:xybrid-kotlin`）发布于 Maven Central，通过 BoltFFI 生成的绑定与 Kotlin 风格的 facade 实现类型安全的本地 ML 推理。安装与核心 API 参考请见 [Android SDK 指南](/zh/docs/sdks/android)；密钥与轨迹导出请见 [API 密钥](/zh/docs/concepts/api-keys)。
+
+本页介绍 Kotlin 特有的使用模式与高级用法。
+
+## 密封类
+
+SDK 利用 Kotlin 密封类实现穷举模式匹配。
+
+### Envelope 变体
+
+```kotlin
+val envelope: XybridEnvelope = when (inputType) {
+    InputType.AUDIO -> Envelope.audio(audioBytes, 16000u)
+    InputType.TEXT -> Envelope.text("Hello world")
+    InputType.EMBEDDING -> Envelope.embedding(floatList)
+}
+```
+
+### 错误处理
+
+```kotlin
+val result = try {
+    model.run(envelope)
+} catch (e: XybridException) {
+    when (e) {
+        is XybridException.ModelNotFound -> showError("Model ${e.modelId} not found")
+        is XybridException.InferenceFailed -> showError("Failed: ${e.message}")
+        is XybridException.InvalidInput -> showError("Bad input: ${e.message}")
+        is XybridException.IoException -> showError("I/O error: ${e.message}")
+    }
+    return
+}
+```
+
+## 协程集成
+
+模型加载是显式的挂起操作。`Xybrid.model(...)` 只描述来源，不执行 I/O：
+
+```kotlin
+class InferenceRepository {
+    suspend fun loadModel(modelId: String): XybridModel =
+        Xybrid.model(modelId).load()
+
+    suspend fun runInference(
+        model: XybridModel,
+        envelope: XybridEnvelope
+    ): XybridResult = model.runAsync(envelope)
+}
+```
+
+## Jetpack Compose 集成
+
+```kotlin
+@Composable
+fun InferenceScreen() {
+    var result by remember { mutableStateOf<XybridResult?>(null) }
+    var isLoading by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    Button(onClick = {
+        scope.launch {
+            isLoading = true
+            val model = Xybrid.model("kokoro-82m").load()
+            result = model.runAsync(Envelope.text("Hello from Compose!"))
+            isLoading = false
+        }
+    }) {
+        Text(if (isLoading) "Running..." else "Run Inference")
+    }
+
+    result?.let {
+        Text("Output: ${it.text ?: "Audio output"}")
+        Text("Latency: ${it.latencyMs}ms")
+    }
+}
+```
+
+## 类型别名
+
+SDK 提供与完整限定名对应的短别名：
+
+| 别名 | 完整类型 |
+|-------|-----------|
+| `ModelLoader` | `XybridModelLoader` |
+| `Model` | `XybridModel` |
+| `Result` | `XybridResult` |
+| `VoiceInfo` | `XybridVoiceInfo` |
+| `GenerationConfig` | `XybridGenerationConfig` |
+| `XybridException` | `XybridError` |
+
+`Envelope` 不是别名——它是带工厂方法的 `object`
+（`Envelope.text(...)`、`Envelope.image(...)`、`Envelope.userMessage(...)`），返回 `XybridEnvelope`。
+
+`Xybrid.model(id)` 是注册表模型的简写，也可以传入类型化的 `ModelSource.bundle(...)`、`ModelSource.directory(...)`、`ModelSource.huggingFace(...)` 或 `ModelSource.modelFile(...)`（原始 GGUF 文件）。这些调用只返回未加载的 `ModelLoader`；调用挂起函数 `load()` 才会执行加载。Java 调用方或已在工作线程上的调用方可以使用显式阻塞的 `loadBlocking()`。
+
+完整 API 参考请见 [Android SDK 指南](/zh/docs/sdks/android)。

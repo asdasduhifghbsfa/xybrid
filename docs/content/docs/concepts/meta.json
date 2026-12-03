@@ -1,0 +1,12 @@
+{
+  "title": "Concepts",
+  "description": "Core concepts and how Xybrid works",
+  "pages": [
+    "models",
+    "pipelines",
+    "hybrid-execution",
+    "api-keys",
+    "streaming",
+    "caching"
+  ]
+}

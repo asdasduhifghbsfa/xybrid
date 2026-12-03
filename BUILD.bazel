@@ -1,0 +1,1082 @@
+# Root package. The exports_files watchers let rules_rs watch //:Cargo.lock and
+# //:Cargo.toml as the dependency source of truth.
+exports_files([
+    "Cargo.lock",
+    "Cargo.toml",
+])
+
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("@rules_cc//cc:defs.bzl", "cc_library", "objc_library")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//bazel/ggml:android.bzl", "ANDROID_ARM64_CPU_VARIANTS", "ANDROID_ARM64_GGML_LIBS")
+
+# Kitten is opt-in and consumes a privately staged, verified static archive.
+#
+# scope = "target": the exec configuration resets the flag. rules_rust's
+# wrappers configure every Rust dep a second time in exec (proc_macro_deps),
+# so with the default "universal" scope a flag-on Android AAR build also
+# resolved xybrid-core's engine dep for the Linux build host and required the
+# host's private slice (@zzz_linux) besides @zzz_android. No build tool links
+# the engine, so exec builds never need it.
+bool_flag(name = "tts_zzz", build_setting_default = False, scope = "target", visibility = ["//visibility:public"])
+config_setting(
+    name = "tts_zzz_enabled", flag_values = {":tts_zzz": "true"},
+    visibility = ["//visibility:public"],
+)
+
+# Opt in to the transcribe.cpp batch ASR runtime on the target platform.
+bool_flag(
+    name = "asr_transcribecpp",
+    build_setting_default = False,
+    scope = "target",
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "asr_transcribecpp_enabled",
+    flag_values = {":asr_transcribecpp": "true"},
+    visibility = ["//visibility:public"],
+)
+
+# The macOS GPU lane toggle (Flip 2). Both darwin lanes share the SAME Rust
+# feature set (CoreML/vision are bindings — pure Rust, cross-
+# compilable, so keeping features identical maximizes rlib cache overlap
+# between the RBE CPU lane and the Mac Metal lane). The flag flips only what
+# physically differs: llama.cpp's GGML_METAL/ACCELERATE, which need Xcode —
+# so --//:metal=true builds must run ON a Mac (see build:macos-metal).
+bool_flag(
+    name = "metal",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "metal_enabled",
+    flag_values = {":metal": "true"},
+    visibility = ["//visibility:public"],
+)
+
+# The desktop-Linux GPU lane toggle — the Bazel half of the Vulkan chapter
+# (#307 turned GGML_VULKAN on for CARGO builds via XYBRID_LLAMA_CPP_VULKAN;
+# the shipped Linux CLI comes from Bazel, which never reads that env var).
+# Same shape as --//:metal above: identical Rust features on both lanes, the
+# flag flips only llama.cpp's GGML_VULKAN, and the flipped compile lives in a
+# separate target (//:llama_vulkan) that must run on a machine carrying the
+# Vulkan SDK (see build:linux-vulkan).
+#
+# --//:metal=true --//:vulkan=true together is meaningless (darwin vs linux)
+# and Bazel reports it as an ambiguous select match naming both settings, which
+# is a clear enough failure to not be worth a config_setting_group guard.
+bool_flag(
+    name = "vulkan",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "vulkan_enabled",
+    flag_values = {":vulkan": "true"},
+    visibility = ["//visibility:public"],
+)
+
+# Host platform for Linux hosts (CI runners): rules_rs' experimental toolchains
+# need an explicit host platform carrying a libc constraint on Linux. Activated
+# by `common:linux` in .bazelrc (auto-applied via --enable_platform_specific_config).
+# Mirrors hermetic-llvm/e2e/rules_rs.
+platform(
+    name = "host_linux_gnu",
+    constraint_values = [
+        "@llvm//constraints/libc:gnu.2.28",
+    ],
+    parents = ["@platforms//host"],
+)
+
+# GATE 3: vendored llama.cpp source (git submodule at vendor/llama-cpp), fed to
+# the llama-cpp-sys build script so build.rs uses it instead of cloning (no network
+# in Bazel actions). Owned by the root package since vendor/ has no BUILD of its own.
+filegroup(
+    name = "llama_src",
+    srcs = glob(
+        ["vendor/llama-cpp/**"],
+        exclude = ["vendor/llama-cpp/**/BUILD", "vendor/llama-cpp/**/BUILD.bazel"],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+# Audited decision renderer closure from the same immutable upstream pin.
+# It links neither common/chat.cpp nor the server application. The model
+# runtime dependency remains selected by wrapper_cc (including Android DL).
+#
+# Only common/ reaches dependents (for jinja/*.h and json.h). wrapper_cc gets
+# ggml.h from the llama build it links; a second copy on its include path
+# redefines every ggml type, so ggml.h and nlohmann stay private below.
+# llama.cpp's src/ is never on the path: its unicode.h shadows common's.
+cc_library(
+    name = "llama_decision_jinja",
+    copts = ["-std=c++17"] + select({
+        "@rules_rs//rs/platforms/config:wasm32-unknown-emscripten": ["-fexceptions"],
+        "//conditions:default": [],
+    }),
+    srcs = [
+        "vendor/llama-cpp/common/jinja/lexer.cpp",
+        "vendor/llama-cpp/common/jinja/parser.cpp",
+        "vendor/llama-cpp/common/jinja/runtime.cpp",
+        "vendor/llama-cpp/common/jinja/value.cpp",
+        "vendor/llama-cpp/common/jinja/string.cpp",
+        "vendor/llama-cpp/common/json.cpp",
+        "vendor/llama-cpp/common/unicode.cpp",
+        "vendor/llama-cpp/common/unicode.h",
+    ],
+    hdrs = glob(["vendor/llama-cpp/common/jinja/*.h"]) + [
+        "vendor/llama-cpp/common/json.h",
+    ],
+    implementation_deps = [":llama_decision_jinja_private_headers"],
+    includes = ["vendor/llama-cpp/common"],
+    visibility = ["//visibility:public"],
+)
+
+# Headers only the Jinja closure's own sources compile against: ggml.h and
+# nlohmann, both for common/json.cpp.
+cc_library(
+    name = "llama_decision_jinja_private_headers",
+    hdrs = glob(["vendor/llama-cpp/vendor/nlohmann/*.hpp"]) + [
+        "vendor/llama-cpp/ggml/include/ggml.h",
+    ],
+    includes = [
+        "vendor/llama-cpp/ggml/include",
+        "vendor/llama-cpp/vendor",
+    ],
+)
+
+# The browser runtime uses the same pinned sources as //:llama. These sources
+# mirror ggml/src/{,ggml-cpu/}CMakeLists.txt and src/CMakeLists.txt. Keeping the
+# browser build in Bazel lets Emscripten's registered toolchain own compilation
+# and the final JS/WASM link, including the Rust static library.
+py_binary(
+    name = "browser_version_tool",
+    srcs = ["//tools/scripts:llama_browser_version.py"],
+    main = "//tools/scripts:llama_browser_version.py",
+)
+
+genrule(
+    name = "browser_version",
+    srcs = [
+        ".github/llamacpp-version.json",
+        "vendor/llama-cpp/CMakeLists.txt",
+        "vendor/llama-cpp/ggml/CMakeLists.txt",
+    ],
+    outs = ["browser_version/llama-version.h", "browser_version/ggml-version.h"],
+    cmd = "$(execpath :browser_version_tool) $(location vendor/llama-cpp/CMakeLists.txt) $(location vendor/llama-cpp/ggml/CMakeLists.txt) $(location .github/llamacpp-version.json) $(RULEDIR)/browser_version",
+    tools = [":browser_version_tool"],
+)
+
+cc_library(
+    name = "llama_browser",
+    srcs = glob([
+        "vendor/llama-cpp/src/*.cpp",
+        "vendor/llama-cpp/src/models/*.cpp",
+    ]) + [
+        "vendor/llama-cpp/ggml/src/ggml.c",
+        "vendor/llama-cpp/ggml/src/ggml.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-alloc.c",
+        "vendor/llama-cpp/ggml/src/ggml-backend.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-backend-dl.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-backend-meta.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-backend-reg.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-opt.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-quants.c",
+        "vendor/llama-cpp/ggml/src/ggml-threading.cpp",
+        "vendor/llama-cpp/ggml/src/gguf.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/ggml-cpu.c",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/ggml-cpu.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/arch/wasm/quants.c",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/binary-ops.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/hbm.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/ops.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/quants.c",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/repack.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/traits.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/unary-ops.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/tiled/tiled.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/vec.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/amx/amx.cpp",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/amx/mmq.cpp",
+    ] + select({
+        "//bindings/web/runtime:webgpu_enabled": ["vendor/llama-cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp"],
+        "//conditions:default": [],
+    }),
+    hdrs = [":browser_version"] + glob([
+        "vendor/llama-cpp/include/*.h",
+        "vendor/llama-cpp/src/*.h",
+        "vendor/llama-cpp/src/models/*.h",
+        "vendor/llama-cpp/ggml/include/*.h",
+        "vendor/llama-cpp/ggml/src/*.h",
+        "vendor/llama-cpp/ggml/src/ggml-cpu/**/*.h",
+    ]) + select({
+        "//bindings/web/runtime:webgpu_enabled": [":browser_wgsl"] + glob([
+            "vendor/llama-cpp/ggml/src/ggml-webgpu/*.hpp",
+        ]),
+        "//conditions:default": [],
+    }),
+    copts = ["-fexceptions"] + select({
+        "//bindings/web/runtime:webgpu_enabled": ["--use-port=emdawnwebgpu"],
+        "//conditions:default": [],
+    }),
+    defines = [
+        "GGML_USE_CPU",
+        "GGML_SCHED_MAX_COPIES=4",
+    ] + select({
+        "//bindings/web/runtime:webgpu_enabled": ["GGML_USE_WEBGPU"],
+        "//conditions:default": [],
+    }),
+    includes = [
+        "browser_version",
+        "vendor/llama-cpp/include",
+        "vendor/llama-cpp/src",
+        "vendor/llama-cpp/ggml/include",
+        "vendor/llama-cpp/ggml/src",
+        "vendor/llama-cpp/ggml/src/ggml-cpu",
+        "browser_wgsl",
+    ],
+    linkopts = select({
+        "//bindings/web/runtime:webgpu_enabled": ["--use-port=emdawnwebgpu", "-fexceptions"],
+        "//conditions:default": ["-fexceptions"],
+    }),
+    # Virtual include paths keep the port's absolute header paths out of the
+    # dependency file, while declaring those headers to Bazel.
+    deps = select({
+        "//bindings/web/runtime:webgpu_enabled": ["@emscripten_cache//:emdawnwebgpu_cpp_headers"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+py_binary(
+    name = "browser_embed_wgsl",
+    srcs = ["vendor/llama-cpp/ggml/src/ggml-webgpu/wgsl-shaders/embed_wgsl.py"],
+    main = "vendor/llama-cpp/ggml/src/ggml-webgpu/wgsl-shaders/embed_wgsl.py",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "browser_wgsl",
+    srcs = glob(["vendor/llama-cpp/ggml/src/ggml-webgpu/wgsl-shaders/*.wgsl", "vendor/llama-cpp/ggml/src/ggml-webgpu/wgsl-shaders/*.tmpl"]),
+    outs = ["browser_wgsl/ggml-wgsl-shaders.hpp"],
+    cmd = "$(execpath :browser_embed_wgsl) --input_dir vendor/llama-cpp/ggml/src/ggml-webgpu/wgsl-shaders --output_file $@",
+    tools = [":browser_embed_wgsl"],
+    tags = ["manual"],
+)
+
+# OPTION B: build llama.cpp's libraries hermetically via its own CMakeLists,
+# driven by rules_foreign_cc + the hermetic-llvm clang. Feature flags are MINE
+# here (not build.rs's hardcoded ones) → CPU-only, Metal/Accelerate/BLAS OFF, so
+# this is fully hermetic even on a Mac (no Xcode/xcrun). This is the clean
+# "graph node" llama target the evaluation's Option B describes.
+load("@rules_foreign_cc//foreign_cc:defs.bzl", "cmake")
+
+# CMake compiles absolute source paths, which __FILE__ retains in ggml's
+# assertion strings. Remap the execroot before Rust bundles the native objects
+# into a staticlib; rules_rust rejects artifacts containing that build path.
+_LLAMA_PATH_FLAGS = "-ffile-prefix-map=$$EXT_BUILD_ROOT=."
+
+# Base llama cmake configuration (CPU-only, hermetic on desktop: Metal OFF).
+# SDK builds omit the application and tools; vision adds standalone mtmd.
+_LLAMA_CACHE_ENTRIES = {
+    "CMAKE_BUILD_TYPE": "Release",
+    "CMAKE_C_FLAGS": _LLAMA_PATH_FLAGS,
+    "CMAKE_CXX_FLAGS": _LLAMA_PATH_FLAGS,
+    "BUILD_SHARED_LIBS": "OFF",
+    "CMAKE_INSTALL_LIBDIR": "lib",
+    "LLAMA_BUILD_EXAMPLES": "OFF",
+    "LLAMA_BUILD_TESTS": "OFF",
+    "LLAMA_BUILD_APP": "OFF",
+    "LLAMA_BUILD_TOOLS": "OFF",
+    "LLAMA_BUILD_SERVER": "OFF",
+    "LLAMA_BUILD_COMMON": "OFF",
+    "LLAMA_SUBPROCESS": "OFF",
+    "LLAMA_BUILD_IS_DEV": "OFF",
+    "LLAMA_CURL": "OFF",
+    # Current llama.cpp uses OpenSSL in its optional HTTP helper. Match the
+    # Cargo embedding build and avoid discovering host headers in cross builds.
+    "LLAMA_OPENSSL": "OFF",
+    "GGML_OPENMP": "OFF",
+    "GGML_NATIVE": "OFF",  # reproducible: no -march=native
+    "GGML_METAL": "OFF",  # <-- the key: no Apple GPU => no Xcode => hermetic
+    "GGML_ACCELERATE": "OFF",
+    "GGML_BLAS": "OFF",
+    "GGML_CUDA": "OFF",
+    "GGML_VULKAN": "OFF",
+}
+
+# Android vision uses standalone mtmd, matching Cargo. Subprocess and video
+# support stay disabled because Android packaging does not ship ffmpeg.
+# GGML_LLAMAFILE=OFF mirrors build.rs's mobile configuration.
+_ANDROID_LLAMA = {
+    "LLAMA_BUILD_MTMD": "ON",
+    "GGML_LLAMAFILE": "OFF",
+    "CMAKE_EXE_LINKER_FLAGS": "-lc++_shared",
+}
+
+# The arm64 AAR (//:llama_android_dl) picks its CPU kernels at RUNTIME, the way
+# llama.cpp's own Android builds do. A static build must choose one ISA for
+# every phone:
+# plain armv8.0 runs everywhere but leaves the dot-product and int8-matmul
+# instructions unused (in the app on a Pixel 8 with LFM2.5-230M: ~210 vs ~600
+# tok/s prompt processing, ~41 vs ~65 generation), while a static dotprod build
+# would SIGILL on older cores. So ggml is built shared, GGML_CPU_ALL_VARIANTS
+# compiles one CPU backend per ISA level as a dlopen-able module, and
+# bindings/kotlin/bazel/jni/ggml_cpu_backend.cpp loads the best one this
+# device supports when libxybrid_bolt.so is loaded.
+#
+# BUILD_SHARED_LIBS is required by GGML_BACKEND_DL. rules_foreign_cc names the
+# platform Linux, which would (a) pick ggml's desktop-Linux variant list and
+# (b) give every library a versioned soname (libggml.so.0) that an APK cannot
+# carry — the hook fixes (a) inside ggml's scope, NO_VERSIONED_SONAME fixes
+# (b) everywhere, as CMake's own Android platform does. The shared libraries
+# and modules need the C++ runtime like the tool executables, the 16 KB page
+# alignment Android 15+ devices require, and no symbol table (-s keeps the
+# dynamic symbols ggml's loader looks up).
+_ANDROID_ARM64_LLAMA = _LLAMA_CACHE_ENTRIES | _ANDROID_LLAMA | {
+    "BUILD_SHARED_LIBS": "ON",
+    "GGML_BACKEND_DL": "ON",
+    "GGML_CPU_ALL_VARIANTS": "ON",
+    "CMAKE_PROJECT_ggml_INCLUDE": "$$EXT_BUILD_ROOT/$(execpath //bazel/ggml:android_system_name.cmake)",
+    "CMAKE_PLATFORM_NO_VERSIONED_SONAME": "ON",
+    "CMAKE_SHARED_LINKER_FLAGS": "-lc++_shared -Wl,-z,max-page-size=16384 -Wl,-s",
+    "CMAKE_MODULE_LINKER_FLAGS": "-lc++_shared -Wl,-z,max-page-size=16384 -Wl,-s",
+}
+
+# out_static_libs differs by platform: android adds libmtmd.a (vision).
+_LLAMA_LIBS = [
+    "libllama.a",
+    "libggml.a",
+    "libggml-base.a",
+    "libggml-cpu.a",
+]
+
+# Upstream links this internal archive into mtmd but does not install it.
+_STAGE_VENDOR_HASH = "mkdir -p $$INSTALLDIR/lib && cp $$BUILD_TMPDIR/vendor/hash/libvendor-hash.a $$INSTALLDIR/lib/"
+
+# Shared darwin cmake config (CPU lane //:llama darwin arm + //:llama_metal).
+# CMAKE_SYSTEM pair: same rfcc gap as windows — no darwin _TARGET_OS_PARAMS
+# entry, so without it cmake detects the Linux exec host and ggml defines
+# _GNU_SOURCE instead of _DARWIN_C_SOURCE. With SYSTEM_NAME=Darwin cmake also
+# requires Mach-O binutils (CMakeFindBinUtils) — pointed at the hermetic llvm
+# equivalents via $(execpath) (labels ride in via build_data, cfg=exec).
+# Vision (standalone mtmd) for parity with the shipped platform-macos CLI.
+# Metal GPU backend, shared by the Apple Metal lanes (macOS //:llama_metal + iOS).
+_METAL_CMAKE_FLAGS = {
+    "GGML_METAL": "ON",
+    "GGML_ACCELERATE": "ON",
+}
+
+# ggml's Vulkan backend, used by the Linux GPU lane (//:llama_vulkan).
+#
+# The three Vulkan_* pins matter as much as GGML_VULKAN itself. ggml's
+# ggml-vulkan/CMakeLists.txt opens with
+# `find_package(Vulkan COMPONENTS glslc REQUIRED)`, and under the hermetic
+# toolchain CMAKE_SYSROOT points at hermetic-llvm's sysroot — so FindVulkan's
+# find_path/find_library would search that sysroot and miss the SDK payload the
+# exec machine has under /usr. A pre-set cache variable short-circuits find_*
+# entirely, and cache_entries is exactly `-D<var>=<value>`, so pinning the three
+# results FindVulkan would otherwise compute makes discovery a non-issue.
+#
+# INCLUDE DIR: deliberately NOT /usr/include, even though that is where
+# `apt-get install libvulkan-dev` puts vulkan/ (and where FindVulkan would land).
+# cmake turns Vulkan_INCLUDE_DIRS into a `-I` on ggml-vulkan's TUs, and a `-I`
+# is searched BEFORE the toolchain's sysroot — so /usr/include would shadow
+# hermetic-llvm's libc headers for those files. Compiling against the runner's
+# glibc 2.39 headers while linking hermetic glibc 2.28 is how you get symbols
+# like `__isoc23_sscanf` (a 2.38+ header redirect) into the binary and the
+# glibc floor silently rises. The Vulkan CI job instead stages a directory
+# holding ONLY the vulkan trees, and the smoke asserts the floor.
+_VULKAN_INCLUDE_DIR = "/opt/xybrid-vulkan-include"
+
+# THE LOADER is NOT taken from the exec machine, for two independent reasons
+# (both learned the hard way in CI):
+#
+#   1. Its libvulkan.so is built against ITS glibc, so resolving it against
+#      hermetic-llvm's 2.28 sysroot leaves the loader's own imports undefined —
+#      `ld.lld: error: undefined reference: __isoc23_sscanf@GLIBC_2.38`.
+#   2. A host path is not an action input, so it is simply absent when the
+#      final Rust link runs on a remote worker.
+#
+# //bazel/vulkan:libvulkan.so is a link-time stub built by our own toolchain,
+# carrying the real SONAME so the binary still binds to the machine's real
+# loader at runtime. See bazel/vulkan/vulkan_stub.c for the full reasoning.
+# `data` + `$(execpath)` is the same shape the linux/windows arms already use
+# for the static C++ runtime archives.
+_VULKAN_LIBRARY = "$$EXT_BUILD_ROOT/$(execpath //bazel/vulkan:libvulkan.so)"
+
+_VULKAN_CMAKE_FLAGS = {
+    "GGML_VULKAN": "ON",
+    "Vulkan_INCLUDE_DIR": _VULKAN_INCLUDE_DIR,
+    "Vulkan_LIBRARY": _VULKAN_LIBRARY,
+    # glslc is executed, never linked or included, so it has neither hazard and
+    # comes straight from the exec machine.
+    "Vulkan_GLSLC_EXECUTABLE": "/usr/bin/glslc",
+    "SPIRV-Headers_DIR": "$$EXT_BUILD_ROOT/bazel/vulkan",
+}
+
+# The static C++ runtime archives the linux and windows-gnu lanes hand to cmake
+# (see CMAKE_CXX_STANDARD_LIBRARIES below). cfg=target — the same labels resolve
+# per-platform — unlike build_data's exec-config host tools.
+_STATIC_CXX_RUNTIME_LIBS = [
+    "@llvm//runtimes/libcxx:libcxx.static",
+    "@llvm//runtimes/libcxx:libcxxabi.static",
+    "@llvm//runtimes/libunwind:libunwind.static",
+]
+
+# Desktop-linux config, shared by the CPU lane (//:llama's linux arm) and the
+# GPU lane (//:llama_vulkan).
+#
+# Vision uses standalone mtmd, matching Cargo's platform-desktop feature.
+# Keep the static C++ runtimes available to CMake's hermetic link checks.
+# GGML_LLAMAFILE stays default-ON (android-only off).
+#
+# PIC so these static libs also link into a -shared consumer (the Flutter
+# cdylib, //bindings/flutter/rust): stb_image's __thread globals otherwise emit
+# R_X86_64_TPOFF32, illegal in a shared lib. Harmless for the CLI exe
+# (macOS/arm64 is PIC by default, Android via the NDK, so only the linux GNU arm
+# needs this explicitly).
+_LINUX_LLAMA = _LLAMA_CACHE_ENTRIES | {
+    "LLAMA_BUILD_MTMD": "ON",
+    "CMAKE_CXX_STANDARD_LIBRARIES": "$$EXT_BUILD_ROOT/$(execpath @llvm//runtimes/libcxx:libcxx.static) $$EXT_BUILD_ROOT/$(execpath @llvm//runtimes/libcxx:libcxxabi.static) $$EXT_BUILD_ROOT/$(execpath @llvm//runtimes/libunwind:libunwind.static)",
+    "CMAKE_POSITION_INDEPENDENT_CODE": "ON",
+}
+
+_DARWIN_LLAMA = _LLAMA_CACHE_ENTRIES | {
+    "CMAKE_SYSTEM_NAME": "Darwin",
+    "CMAKE_SYSTEM_PROCESSOR": "arm64",
+    "CMAKE_INSTALL_NAME_TOOL": "$$EXT_BUILD_ROOT/$(execpath @llvm//tools:llvm-install-name-tool)",
+    "CMAKE_OTOOL": "$$EXT_BUILD_ROOT/$(execpath @llvm//tools:llvm-otool)",
+    "LLAMA_BUILD_MTMD": "ON",
+}
+
+# iOS device (Apple G1+G2), built LOCALLY on a Mac via Xcode's iphoneos SDK
+# (apple_support toolchain). Same rfcc gap as darwin/windows — no iOS entry in
+# rfcc's _TARGET_OS_PARAMS, so set CMAKE_SYSTEM_NAME=iOS explicitly, else cmake
+# detects the macOS EXEC host and builds llama as macOS. OSX_SYSROOT=iphoneos +
+# ARCHITECTURES=arm64 pick the iOS SDK via xcrun; deployment 16.0 matches
+# Package.swift / boltffi.toml. G2: Metal GPU + Accelerate ON (Xcode's metal
+# compiler, Mac-bound) — iOS always ships with Metal, so unlike desktop it needs
+# no --//:metal flag; just turn it on for the iOS arm. No Mach-O binutils
+# overrides (unlike the darwin CROSS): iOS builds ON the Mac (/usr/bin/otool).
+_IOS_LLAMA = _LLAMA_CACHE_ENTRIES | {
+    "CMAKE_SYSTEM_NAME": "iOS",
+    "CMAKE_SYSTEM_PROCESSOR": "arm64",
+    "CMAKE_OSX_SYSROOT": "iphoneos",
+    "CMAKE_OSX_ARCHITECTURES": "arm64",
+    "CMAKE_OSX_DEPLOYMENT_TARGET": "16.0",
+    "IOS": "ON",
+    # Standalone mtmd matches platform-ios vision without building CLI tools.
+    "LLAMA_BUILD_MTMD": "ON",
+    "CMAKE_CXX_STANDARD_LIBRARIES": "-lc++",
+} | _METAL_CMAKE_FLAGS
+
+# iOS simulator (Apple G4a). Identical to the device arm EXCEPT the sysroot:
+# CMAKE_SYSTEM_NAME stays iOS (cmake's iOS covers device + sim; the sysroot is
+# what distinguishes them), arch stays arm64 (Apple-Silicon Macs run the sim on
+# arm64), deployment/Metal/vision all match device. iphonesimulator's SDK ships
+# Metal + CoreML (CPU-backed on the sim), so GGML_METAL stays ON — matching the
+# slice boltffi already ships (its cargo sim build enables Metal via target_os=ios).
+_IOS_SIM_LLAMA = _IOS_LLAMA | {
+    "CMAKE_OSX_SYSROOT": "iphonesimulator",
+}
+
+cmake(
+    name = "llama",
+    # armv7: rfcc's crosstool has no CMAKE_SYSTEM_PROCESSOR mapping for armv7,
+    # so cmake falls back to the EXEC machine's uname (x86_64 RBE worker) and
+    # ggml's arch detection applies x86 SIMD flags (-mavx/-mf16c/…) to the arm
+    # compile. CMAKE_SYSTEM_* set via cache_entries are absorbed into the
+    # generated toolchain file (a plain -D is overridden by it), steering ggml
+    # onto its ARM path. (aarch64/x86_64 map correctly on their own.)
+    # Android mirrors build.rs's mobile cmake block: GGML_LLAMAFILE=OFF
+    # (llamafile's sgemm uses NEON fp16 intrinsics armv7 doesn't have; today's
+    # pipeline disables it on android across the board). armv7 additionally
+    # needs the CMAKE_SYSTEM pair: rfcc only honors CMAKE_SYSTEM_PROCESSOR
+    # (moving it into the generated crossfile) when CMAKE_SYSTEM_NAME is
+    # user-set — without them ggml detects the EXEC worker's x86_64 and applies
+    # x86 SIMD flags to the arm compile (verified in the configure log).
+    cache_entries = select({
+        "@rules_rs//rs/platforms/config:armv7-linux-androideabi": _LLAMA_CACHE_ENTRIES | _ANDROID_LLAMA | {
+            "CMAKE_SYSTEM_NAME": "Linux",
+            "CMAKE_SYSTEM_PROCESSOR": "arm",
+        },
+        "@rules_rs//rs/platforms/config:aarch64-linux-android": _LLAMA_CACHE_ENTRIES | _ANDROID_LLAMA,
+        "@rules_rs//rs/platforms/config:x86_64-linux-android": _LLAMA_CACHE_ENTRIES | _ANDROID_LLAMA,
+        # Desktop Windows cross (GNU/MinGW). rfcc has NO windows entry in its
+        # _TARGET_OS_PARAMS, so CMAKE_SYSTEM_NAME is not auto-set — without it
+        # cmake detects the Linux exec host and ggml takes its non-Windows path.
+        # Set the pair explicitly (rfcc only folds CMAKE_SYSTEM_PROCESSOR into the
+        # crossfile when CMAKE_SYSTEM_NAME is user-set); AMD64 → ggml x86 arch.
+        # Same shape as the armv7 seeding above.
+        # Windows vision uses standalone mtmd, matching platform-desktop.
+        # CMake's link checks use the same hermetic runtimes as the Linux arm.
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-gnu": _LLAMA_CACHE_ENTRIES | {
+            "CMAKE_SYSTEM_NAME": "Windows",
+            "CMAKE_SYSTEM_PROCESSOR": "AMD64",
+            "LLAMA_BUILD_MTMD": "ON",
+            "CMAKE_CXX_STANDARD_LIBRARIES": "$$EXT_BUILD_ROOT/$(execpath @llvm//runtimes/libcxx:libcxx.static) $$EXT_BUILD_ROOT/$(execpath @llvm//runtimes/libcxx:libcxxabi.static) $$EXT_BUILD_ROOT/$(execpath @llvm//runtimes/libunwind:libunwind.static)",
+            # mtmd-audio uses M_PI, which MinGW's math.h hides under strict
+            # ANSI (glibc/bionic expose it by default — this bites only the
+            # windows cross). rfcc maps these to CMAKE_*_FLAGS_INIT with
+            # replace=False, so they APPEND to the toolchain-derived flags.
+            "CMAKE_C_FLAGS": _LLAMA_PATH_FLAGS + " -D_USE_MATH_DEFINES",
+            "CMAKE_CXX_FLAGS": _LLAMA_PATH_FLAGS + " -D_USE_MATH_DEFINES",
+        },
+        # Desktop Windows cross (MSVC ABI) — the Flutter/cargokit lane. Same
+        # CMAKE_SYSTEM seeding and vision set as the GNU arm above, but the C++
+        # runtime is Microsoft's STL, autolinked by `#pragma comment(lib, ...)`
+        # out of @msvc_runtime's headers. So NO CMAKE_CXX_STANDARD_LIBRARIES:
+        # the libc++/libcxxabi/libunwind trio the MinGW arm has to hand-feed is
+        # exactly what the MSVC sysroot already provides.
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-msvc": _LLAMA_CACHE_ENTRIES | {
+            "CMAKE_SYSTEM_NAME": "Windows",
+            "CMAKE_SYSTEM_PROCESSOR": "AMD64",
+            "LLAMA_BUILD_MTMD": "ON",
+            # CMake's Windows-Clang module enables the RC language and there is
+            # no resource compiler on a Linux worker's PATH ("No
+            # CMAKE_RC_COMPILER could be found"). llvm-rc is the hermetic
+            # equivalent; the label rides in via build_data (cfg=exec).
+            "CMAKE_RC_COMPILER": "$$EXT_BUILD_ROOT/$(execpath @llvm//tools:llvm-rc)",
+            # mtmd-audio's M_PI, same as the MinGW arm: Microsoft's math.h is
+            # where _USE_MATH_DEFINES comes from in the first place.
+            "CMAKE_C_FLAGS": _LLAMA_PATH_FLAGS + " -D_USE_MATH_DEFINES",
+            "CMAKE_CXX_FLAGS": _LLAMA_PATH_FLAGS + " -D_USE_MATH_DEFINES",
+        },
+        # macOS cross from Linux RBE (the macOS-CPU lane): same rfcc gap as
+        # windows — no darwin entry in rfcc's _TARGET_OS_PARAMS, so without
+        # CMAKE_SYSTEM_NAME cmake detects the Linux exec host and ggml defines
+        # _GNU_SOURCE instead of _DARWIN_C_SOURCE (u_int/u_char vanish from the
+        # SDK headers). Metal stays OFF (base entries): CPU-only is the lane
+        # that can leave the Mac; Metal needs Xcode.
+        # Desktop-linux CPU lane — see _LINUX_LLAMA above for what it carries
+        # (vision, the static C++ runtime for the throwaway tool exes, PIC).
+        # The GPU lane is the same dict plus _VULKAN_CMAKE_FLAGS, in the
+        # separate //:llama_vulkan target below.
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": _LINUX_LLAMA,
+        # darwin CPU lane (RBE): _DARWIN_LLAMA + the SDK's -lc++ for the tool
+        # exes (resolves against the sysroot's libc++.tbd stubs; the tools are
+        # discarded). NOT the hermetic static libcxx: compiling hermetic-llvm's
+        # libcxx from source FOR A DARWIN TARGET breaks against the minimal
+        # SDK regardless of exec platform (_CTYPE_* undeclared in ___wctype.h,
+        # unresolved using declarations) — same reason //:llama_metal links
+        # -lc++. The static-archive approach remains linux-only.
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": _DARWIN_LLAMA | {
+            "CMAKE_CXX_STANDARD_LIBRARIES": "-lc++",
+        },
+        # iOS device (Apple G1) — Mac-local build via the iphoneos SDK.
+        "@rules_rs//rs/platforms/config:aarch64-apple-ios": _IOS_LLAMA,
+        # iOS simulator (Apple G4a) — same, via the iphonesimulator SDK.
+        "@rules_rs//rs/platforms/config:aarch64-apple-ios-sim": _IOS_SIM_LLAMA,
+        "//conditions:default": _LLAMA_CACHE_ENTRIES,
+    }),
+    # iOS builds LOCALLY (--config=ios never uses --config=remote), so the exec
+    # platform is already this Mac — no exec_compatible_with pin needed (unlike
+    # //:llama_metal, which runs under remote exec and must be forced local).
+    # rfcc's PATH is sanitized, so hand the iOS arm the Apple-Silicon Homebrew
+    # path so it finds the preinstalled cmake/make (--config=ios registers them);
+    # /usr/bin keeps xcrun reachable. Default {} keeps other arms' keys stable.
+    env = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-ios": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
+        "@rules_rs//rs/platforms/config:aarch64-apple-ios-sim": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
+        "//conditions:default": {},
+    }),
+    # (macOS-host PATH hack removed for the RBE/Linux test — on Linux workers
+    # rfcc finds its own downloaded cmake; /opt/homebrew doesn't exist there.)
+    # Mach-O binutils for the darwin cross, referenced by the darwin
+    # cache_entries via $(execpath). build_data is cfg=exec: the platform-
+    # selected alias resolves to the binary that runs on the BUILD worker.
+    # Darwin-scoped so other platforms' action keys stay byte-stable.
+    build_data = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": [
+            "@llvm//tools:llvm-install-name-tool",
+            "@llvm//tools:llvm-otool",
+        ],
+        # windows-msvc: the resource compiler CMake's Windows-Clang module
+        # insists on, referenced by that arm's CMAKE_RC_COMPILER.
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-msvc": [
+            "@llvm//tools:llvm-rc",
+        ],
+        "//conditions:default": [],
+    }),
+    # linux + windows vision: the static C++ runtime archives referenced by
+    # those arms' CMAKE_CXX_STANDARD_LIBRARIES. cfg=target (they're linked into
+    # TARGET binaries), unlike build_data's exec-config host tools. darwin
+    # deliberately absent: darwin-target libcxx-from-source is broken (see the
+    # darwin arm comment) — both darwin lanes use the SDK's -lc++.
+    data = select({
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": _STATIC_CXX_RUNTIME_LIBS,
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-gnu": _STATIC_CXX_RUNTIME_LIBS,
+        "//conditions:default": [],
+    }),
+    lib_source = ":llama_src",
+    # The default target builds the libraries; application and tools are off.
+    out_static_libs = select({
+        "@rules_rs//rs/platforms/config:aarch64-linux-android": ["libmtmd.a", "libvendor-hash.a"] + _LLAMA_LIBS,
+        "@rules_rs//rs/platforms/config:armv7-linux-androideabi": ["libmtmd.a", "libvendor-hash.a"] + _LLAMA_LIBS,
+        "@rules_rs//rs/platforms/config:x86_64-linux-android": ["libmtmd.a", "libvendor-hash.a"] + _LLAMA_LIBS,
+        # Desktop-linux vision (Flip 1) also collects libmtmd.
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": ["libmtmd.a", "libvendor-hash.a"] + _LLAMA_LIBS,
+        # Darwin vision (Flip 2 parity — both CPU and Metal lanes).
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": ["libmtmd.a", "libvendor-hash.a"] + _LLAMA_LIBS,
+        # iOS parity: Metal backend archive + vision (libmtmd), like darwin.
+        "@rules_rs//rs/platforms/config:aarch64-apple-ios": ["libmtmd.a", "libvendor-hash.a", "libggml-metal.a"] + _LLAMA_LIBS,
+        # iOS simulator (G4a): same archive set as the device arm.
+        "@rules_rs//rs/platforms/config:aarch64-apple-ios-sim": ["libmtmd.a", "libvendor-hash.a", "libggml-metal.a"] + _LLAMA_LIBS,
+        # Windows/MinGW: ggml/CMakeLists.txt sets CMAKE_STATIC_LIBRARY_PREFIX=""
+        # on WIN32, so the ggml archives have NO `lib` prefix (ggml.a, not
+        # libggml.a) — while llama (sibling scope) keeps it (libllama.a), and
+        # so does mtmd (tools/mtmd, also outside ggml's directory scope).
+        # Windows/MSVC: CMake's Windows-Clang module sets
+        # CMAKE_STATIC_LIBRARY_PREFIX="" and _SUFFIX=".lib" for every target, so
+        # unlike the MinGW arm there is no `lib` prefix anywhere and llama/mtmd
+        # follow the same rule as ggml.
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-msvc": [
+            "mtmd.lib",
+            "vendor-hash.lib",
+            "llama.lib",
+            "ggml.lib",
+            "ggml-base.lib",
+            "ggml-cpu.lib",
+        ],
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-gnu": [
+            "libmtmd.a",
+            "libvendor-hash.a",
+            "libllama.a",
+            "ggml.a",
+            "ggml-base.a",
+            "ggml-cpu.a",
+        ],
+        "//conditions:default": _LLAMA_LIBS,
+    }),
+    # Windows: ggml/CMakeLists.txt installs the ggml umbrella/base libs with
+    # `install(TARGETS ggml LIBRARY)` (no ARCHIVE). On Linux that still lands the
+    # static .a, but on Windows CMake treats a static lib strictly as an ARCHIVE
+    # artifact, so libggml*.a never reaches the install lib/ (only libllama.a,
+    # which has its own rule, does). Copy the built ggml archives into lib/ so
+    # rfcc can collect them. No-op on other platforms (proven install works there).
+    postfix_script = select({
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-msvc": "mkdir -p $$INSTALLDIR/lib && find $$BUILD_TMPDIR \\( -name '*.a' -o -name '*.lib' \\) -exec cp -f {} $$INSTALLDIR/lib/ \\;",
+        "@rules_rs//rs/platforms/config:x86_64-pc-windows-gnu": "mkdir -p $$INSTALLDIR/lib && find $$BUILD_TMPDIR -name '*.a' -exec cp -f {} $$INSTALLDIR/lib/ \\;",
+        "//conditions:default": _STAGE_VENDOR_HASH,
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# The macOS GPU lane (Flip 2): llama with Metal + Accelerate, a SEPARATE target
+# so (a) the proven //:llama keeps its action keys byte-stable on every lane,
+# and (b) this one can be pinned LOCAL (tags) while the rest of the same build
+# graph executes remotely — the mixed-exec model: a Mac drives the build, RBE
+# compiles the Rust, only this action needs the Mac (Xcode's metal compiler).
+# Selected into the graph by //crates/llama-cpp-sys when --//:metal=true
+# (build:macos-metal). Tool exes link the REAL SDK's -lc++ (hermetic libc++
+# cannot be compiled FROM SOURCE on a mac host — unresolved-using-declaration
+# in its own headers; linux-exec builds of the same target are fine).
+cmake(
+    name = "llama_metal",
+    # rfcc sanitizes PATH to /bin:/usr/bin:/usr/local/bin; the preinstalled
+    # cmake/make/pkg-config (build:macos-metal --extra_toolchains) live in
+    # /opt/homebrew/bin on Apple silicon (incl. the macOS CI runners).
+    env = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
+    build_data = [
+        "@llvm//tools:llvm-install-name-tool",
+        "@llvm//tools:llvm-otool",
+    ],
+    cache_entries = _DARWIN_LLAMA | _METAL_CMAKE_FLAGS | {
+        "CMAKE_CXX_STANDARD_LIBRARIES": "-lc++",
+    },
+    lib_source = ":llama_src",
+    out_static_libs = [
+        "libmtmd.a",
+        "libvendor-hash.a",
+        # ggml's Metal backend is its own archive, linked unconditionally by
+        # cargo's apple path (build.rs:681).
+        "libggml-metal.a",
+    ] + _LLAMA_LIBS,
+    postfix_script = _STAGE_VENDOR_HASH,
+    # Never on a remote (Linux) worker: needs Xcode's metal compiler.
+    # exec_compatible_with pins the EXEC PLATFORM (toolchain resolution) to a
+    # Mac — the no-remote-exec tag alone only pins the spawn strategy, and
+    # under --config=remote toolchain resolution would still pick the
+    # prioritized rbe_linux exec platform, handing this local action LINUX
+    # clang binaries (exec format error 126). NOTE: no target_compatible_with
+    # — the graph carries an analysis-only exec-config copy of this chain
+    # (like //:llama's), and an incompatibility marker on it poisons the whole
+    # top target under --config=remote.
+    exec_compatible_with = ["@platforms//os:macos"],
+    # "manual": keep wildcard builds (bazel build //...) on non-mac machines
+    # from analyzing this target — with no macOS exec platform registered,
+    # exec_compatible_with would hard-fail resolution. Explicit requests and
+    # the transitive path (llama-cpp-sys' --//:metal select) still work.
+    tags = [
+        "manual",
+        "no-remote-exec",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# The desktop-Linux GPU lane: llama with ggml's Vulkan backend. A SEPARATE
+# target for the same two reasons //:llama_metal is separate — //:llama keeps
+# byte-stable action keys on every existing lane, and this one can be pinned
+# LOCAL while the rest of the graph still executes on RBE.
+#
+# WHY LOCAL. The RBE exec image is bare `ubuntu:22.04` (hermetic-llvm's
+# rbe.bzl exec_properties), which carries no glslc, no Vulkan headers and no
+# host compiler. ggml's Vulkan build needs all three on the EXEC machine:
+#
+#   1. `find_package(Vulkan COMPONENTS glslc REQUIRED)` — headers + loader +
+#      the glslc binary (pinned via _VULKAN_CMAKE_FLAGS rather than searched).
+#   2. `vulkan-shaders-gen`, a nested CMake ExternalProject built for the HOST
+#      and then run to compile the .comp shaders. Under rfcc CMAKE_SYSTEM_NAME
+#      is toolchain-set, so cmake takes its CMAKE_CROSSCOMPILING branch and
+#      `detect_host_compiler()` looks for gcc/clang on PATH.
+#
+# So the exec machine is the GitHub runner with .github/actions/setup-vulkan-sdk
+# applied (apt: glslc + libvulkan-dev), not an RBE worker. `no-remote-exec`
+# pins the spawn; unlike //:llama_metal no exec_compatible_with is needed —
+# both the runner and the RBE exec platform are linux/x86_64, so the tools
+# resolved for either platform run here.
+#
+# Not hermetic, by the same reasoning as //:llama_metal's Xcode dependency: a
+# hermetic lane would have to ship glslc (no shaderc/glslang module exists in
+# the BCR today), the Vulkan headers and a host cc as action inputs. Worth
+# doing only if this needs to build on RBE.
+cmake(
+    name = "llama_vulkan",
+    build_data = ["//bazel/vulkan:SPIRV-HeadersConfig.cmake"],
+    # rfcc sanitizes PATH; /usr/bin is where the apt payload's glslc and the
+    # runner's gcc (for vulkan-shaders-gen) live.
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin"},
+    cache_entries = _LINUX_LLAMA | _VULKAN_CMAKE_FLAGS,
+    # The C++ runtime archives the linux arm needs, plus the loader stub that
+    # _VULKAN_CMAKE_FLAGS references by $(execpath).
+    data = _STATIC_CXX_RUNTIME_LIBS + ["//bazel/vulkan:libvulkan.so"],
+    lib_source = ":llama_src",
+    out_static_libs = [
+        "libmtmd.a",
+        "libvendor-hash.a",
+        # ggml's Vulkan backend is its own archive (ggml_add_backend_library),
+        # linked alongside the rest exactly like cargo does it (build.rs:725).
+        "libggml-vulkan.a",
+    ] + _LLAMA_LIBS,
+    postfix_script = _STAGE_VENDOR_HASH,
+    # "manual" for the same reason as //:llama_metal: keep `bazel build //...`
+    # on a machine with no Vulkan SDK from analyzing/building this. Explicit
+    # requests and the transitive path (llama-cpp-sys' --//:vulkan select) work.
+    tags = [
+        "manual",
+        "no-remote-exec",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# The Android arm64 AAR's llama.cpp: shared libraries plus one CPU backend
+# module per ISA level, loaded at runtime (see _ANDROID_ARM64_LLAMA). A SEPARATE
+# target, like //:llama_metal and //:llama_vulkan, so every other arm64 Android
+# consumer — the Flutter cdylib, whose precompiled package carries exactly one
+# .so — keeps //:llama's static build. It is selected by the
+# //bazel/ggml:android_arm64_cpu_variants platform, which only the AAR's
+# packaging (//bindings/kotlin) builds for.
+cmake(
+    name = "llama_android_dl",
+    # The CMAKE_PROJECT_ggml_INCLUDE hook _ANDROID_ARM64_LLAMA references.
+    build_data = ["//bazel/ggml:android_system_name.cmake"],
+    cache_entries = _ANDROID_ARM64_LLAMA,
+    lib_source = ":llama_src",
+    # The shared libraries dependents link (DT_NEEDED) ...
+    out_shared_libs = ANDROID_ARM64_GGML_LIBS,
+    # ... and the CPU-variant modules, which must NOT be linked: ggml installs
+    # GGML_BACKEND_DL modules into bin/, and declaring them as binaries makes
+    # them outputs (one output group each, for the AAR) without putting them in
+    # CcInfo, where every dependent would link all of them.
+    out_binaries = ANDROID_ARM64_CPU_VARIANTS,
+    # "manual" (like //:llama_metal) keeps `bazel build //...` from building it
+    # for the host. Not target_compatible_with: rules_rs also gives each
+    # rust_library's C deps an exec-configuration edge, which a constraint
+    # would turn into an incompatible //crates/llama-cpp-sys.
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+# whisper.cpp, built on the ggml //:llama already produced.
+#
+# A plain cc_library, NOT a second rules_foreign_cc cmake() target. Two reasons,
+# and the first is the whole point of the design:
+#
+#  1. **Exactly one ggml in the binary.** whisper.cpp vendors its own ggml under
+#     `vendor/whisper-cpp/ggml/`, and driving its CMakeLists would configure and
+#     build that copy. A second ggml means duplicate symbols, a bigger artifact,
+#     and two divergent tensor runtimes in one process. Depending on `//:llama`
+#     for both the headers and the archives makes the single-ggml invariant a
+#     property of the build graph rather than a convention.
+#  2. It is cheap and portable. Upstream's `src/CMakeLists.txt` builds
+#     `libwhisper` from ONE translation unit whose only dependencies are the
+#     ggml headers and Threads — nothing is generated at configure time. So this
+#     needs no cmake toolchain, works identically on the NDK / windows-msvc /
+#     apple lanes, and is remote-cacheable like any other cc_library.
+#
+# `src/parakeet.cpp` is deliberately not compiled: a second architecture behind
+# its own header, worth nothing until there is a Parakeet model story.
+#
+# The GPU-lane selects mirror //crates/llama-cpp-sys:wrapper_cc — on those lanes
+# ggml comes from //:llama_metal / //:llama_vulkan instead, and linking whisper
+# against the CPU llama there would reintroduce the duplicate this target exists
+# to avoid.
+cc_library(
+    name = "whisper",
+    srcs = ["vendor/whisper-cpp/src/whisper.cpp"],
+    hdrs = [
+        "vendor/whisper-cpp/include/whisper.h",
+        "vendor/whisper-cpp/src/whisper-arch.h",
+    ],
+    copts = [
+        # Upstream pins cxx_std_11 with a "don't bump" comment, but C++17 is a
+        # superset for this TU and matches the rest of our native surface.
+        "-std=c++17",
+        # Vendored third-party code: silence its noise so it cannot drown real
+        # diagnostics from first-party targets.
+        "-Wno-unused-function",
+        "-Wno-unused-variable",
+        "-Wno-deprecated-declarations",
+    ],
+    # Upstream's CMake injects this as a private compile definition and
+    # `whisper_version()` returns it; without it the TU does not compile. Keep in
+    # step with `project(... VERSION x.y.z)` in vendor/whisper-cpp/CMakeLists.txt
+    # on every submodule bump — the cargo build script parses that file for the
+    # same value.
+    local_defines = [
+        # whisper-arch.h pulls in C++ headers before whisper.cpp defines this
+        # itself. MinGW can therefore process <math.h> too early and hide the
+        # non-standard M_PI constant in strict language modes. Define it from
+        # the command line so it is visible from the first header; the empty
+        # replacement matches upstream's later definition without a warning.
+        "_USE_MATH_DEFINES=",
+        'WHISPER_VERSION=\\"1.9.2\\"',
+    ] + select({
+        # Core ML encoder, see :whisper_coreml.
+        "@platforms//os:ios": [
+            "WHISPER_USE_COREML",
+            "WHISPER_COREML_ALLOW_FALLBACK",
+        ],
+        "//conditions:default": [],
+    }),
+    includes = [
+        "vendor/whisper-cpp/include",
+        "vendor/whisper-cpp/src",
+    ],
+    deps = select({
+        "//:metal_enabled": ["//:llama_metal"],
+        "//:vulkan_enabled": ["//:llama_vulkan"],
+        "//bazel/ggml:cpu_variants_enabled": ["//:llama_android_dl"],
+        "//conditions:default": ["//:llama"],
+    }) + select({
+        "@platforms//os:ios": [":whisper_coreml"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# transcribe.cpp (spike), built on the ggml //:llama already produced — the same
+# single-ggml design as //:whisper above. transcribe.cpp vendors ggml with six
+# downstream patches and its CMake add_subdirectory()s it, so its CMake is never
+# run. Upstream's src/CMakeLists.txt lists exactly the files under src/ (143
+# today, miniz.c included), so a glob matches it; the cargo build script parses
+# that list instead. :transcribe_stock_ggml adapts src/transcribe.cpp for
+# the stock ggml registration and device info APIs (see
+# tools/scripts/transcribe_stock_ggml.py, kept equal to the cargo build's
+# STOCK_GGML_REWRITES).
+py_binary(
+    name = "transcribe_stock_ggml_tool",
+    srcs = ["//tools/scripts:transcribe_stock_ggml.py"],
+    main = "//tools/scripts:transcribe_stock_ggml.py",
+)
+
+genrule(
+    name = "transcribe_stock_ggml",
+    srcs = ["vendor/transcribe-cpp/src/transcribe.cpp"],
+    outs = ["transcribe_stock_ggml/transcribe.cpp"],
+    cmd = "$(execpath :transcribe_stock_ggml_tool) $< $@",
+    tools = [":transcribe_stock_ggml_tool"],
+)
+
+# Defines that reach both miniz.c and its consumer (arch/whisper/model.cpp):
+# compress-only, no stdio, no time, no zlib-compatible names.
+_TRANSCRIBE_MINIZ_DEFINES = [
+    "MINIZ_NO_INFLATE_APIS",
+    "MINIZ_NO_STDIO",
+    "MINIZ_NO_TIME",
+    "MINIZ_NO_ZLIB_COMPATIBLE_NAMES",
+]
+
+cc_library(
+    name = "transcribe_miniz",
+    srcs = [
+        "vendor/transcribe-cpp/src/third_party/miniz/miniz.c",
+        "vendor/transcribe-cpp/src/third_party/miniz/miniz.h",
+    ],
+    copts = [
+        "-w",
+        "-fvisibility=hidden",
+    ],
+    local_defines = _TRANSCRIBE_MINIZ_DEFINES,
+)
+
+cc_library(
+    name = "transcribe",
+    srcs = glob(
+        [
+            "vendor/transcribe-cpp/src/**/*.cpp",
+            "vendor/transcribe-cpp/src/**/*.h",
+        ],
+        exclude = ["vendor/transcribe-cpp/src/transcribe.cpp"],
+    ) + [":transcribe_stock_ggml"],
+    hdrs = glob(["vendor/transcribe-cpp/include/**/*.h"]),
+    copts = [
+        "-std=c++17",
+        # The rewritten transcribe.cpp lives in bazel-out, so its quoted
+        # includes of src/-internal headers need the directory spelled out.
+        "-Ivendor/transcribe-cpp/src",
+        # Upstream builds with hidden visibility; keeps non-API symbols out of
+        # any cdylib that links this archive.
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-Wno-unused-parameter",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+        "-Wno-unused-function",
+        "-Wno-deprecated-declarations",
+        "-Wno-missing-field-initializers",
+    ],
+    # Static archive posture: drops Windows dllimport/export decoration. PUBLIC
+    # upstream too, so consumers of transcribe.h see the same API macro.
+    defines = ["TRANSCRIBE_STATIC"],
+    includes = ["vendor/transcribe-cpp/include"],
+    local_defines = [
+        "TRANSCRIBE_BUILD",
+        'TRANSCRIBE_COMMIT=\\"af4ea6d\\"',
+    ] + _TRANSCRIBE_MINIZ_DEFINES + select({
+        # Upstream links Accelerate on Apple for the host decoder's cblas calls.
+        "@platforms//os:macos": ["TRANSCRIBE_HAS_BLAS=1"],
+        "@platforms//os:ios": ["TRANSCRIBE_HAS_BLAS=1"],
+        "//conditions:default": [],
+    }) + select({
+        # Gates the Metal capability query that keeps pre-Apple7 GPUs (Intel,
+        # AMD Macs, pre-A14 iPhones) off Metal, where ggml's fallback matmul
+        # gives garbage. Keyed on "this ggml has Metal", not on whisper's
+        # GPU-lane selects: macOS gets Metal only with --//:metal=true, while
+        # every iOS //:llama build carries it without the flag.
+        # Two selects, not one: both keys can match (an iOS build with
+        # --//:metal=true), which a single select rejects as ambiguous.
+        "//:metal_enabled": ["TRANSCRIBE_HAS_METAL=1"],
+        "//conditions:default": [],
+    }) + select({
+        "@platforms//os:ios": ["TRANSCRIBE_HAS_METAL=1"],
+        "//conditions:default": [],
+    }) + select({
+        "@platforms//os:windows": [
+            "_USE_MATH_DEFINES",
+            "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR",
+        ],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "@platforms//os:macos": [
+            "-framework",
+            "Accelerate",
+        ],
+        "@platforms//os:ios": [
+            "-framework",
+            "Accelerate",
+        ],
+        "//conditions:default": [],
+    }),
+    # Same GPU-lane selects as //:whisper: never link a second ggml.
+    deps = [":transcribe_miniz"] + select({
+        "//:metal_enabled": ["//:llama_metal"],
+        "//:vulkan_enabled": ["//:llama_vulkan"],
+        "//bazel/ggml:cpu_variants_enabled": ["//:llama_android_dl"],
+        "//conditions:default": ["//:llama"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# whisper.cpp's Core ML encoder bridge: the Bazel half of xybrid-whisper-sys's
+# `coreml` feature. With WHISPER_USE_COREML on //:whisper, a model whose
+# `<name>-encoder.mlmodelc` sits beside its `.bin` runs the encoder through
+# Core ML; WHISPER_COREML_ALLOW_FALLBACK keeps every other model on the ggml
+# encoder. The source is xybrid's own (crates/whisper-cpp-sys/native), which
+# implements the C ABI of upstream's coreml/whisper-encoder.h; none of
+# upstream's src/coreml/* is compiled — its bridge ignores prediction errors
+# and copies unchecked output, and its compat category replaces Core ML's
+# async prediction methods process-wide. iOS only: on macOS Metal is the faster
+# encoder. objc_library compiles `srcs` with ARC.
+objc_library(
+    name = "whisper_coreml",
+    srcs = ["//crates/whisper-cpp-sys:native/xybrid-whisper-coreml.mm"],
+    hdrs = [
+        "vendor/whisper-cpp/src/coreml/whisper-encoder.h",
+        "//crates/whisper-cpp-sys:native/xybrid-whisper-coreml.h",
+    ],
+    copts = [
+        "-std=c++17",
+        # Every shipped iOS config builds for 16.0 (--ios_minimum_os), but a
+        # cargo build of the same source can target an older iOS through
+        # IPHONEOS_DEPLOYMENT_TARGET; every newer API must sit behind @available.
+        "-Werror=unguarded-availability-new",
+    ],
+    # The bridge includes upstream's ABI header as "coreml/whisper-encoder.h".
+    includes = ["vendor/whisper-cpp/src"],
+    sdk_frameworks = [
+        "CoreML",
+        "Foundation",
+    ],
+    target_compatible_with = ["@platforms//os:ios"],
+)
+
+# The `//:ndk_smoke` PoC (a trivial cc_library that proved the NDK
+# cc_toolchain before llama.cpp was wired) and its `//:android_arm64`
+# platform are gone: llama.cpp has shipped through that toolchain for
+# months, and the android lanes select `@rules_rs//rs/platforms:*` via
+# `.bazelrc`'s `build:android-*` configs rather than a local platform().
+
+# Vendored ONNX Runtime (dlopened at runtime), per ABI that ships it — armv7
+# has no vendored ORT (matches today's AAR). libc++_shared.so is NOT taken from
+# vendor anymore: it comes from @androidndk's sysroot, version-matched to the
+# NDK that linked the .so (see bindings/kotlin/BUILD.bazel).
+filegroup(
+    name = "ort_android_arm64",
+    srcs = ["vendor/ort-android/arm64-v8a/libonnxruntime.so"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "ort_android_x86_64",
+    srcs = ["vendor/ort-android/x86_64/libonnxruntime.so"],
+    visibility = ["//visibility:public"],
+)
+
+# Vendored STATIC onnxruntime for the macOS lane (see vendor/ort-macos/README):
+# ort-sys on Apple uses download-binaries, but a build-time download is
+# incompatible with remote execution (the fetched file is not a tracked action
+# output, so it never reaches the rlib-compile action on another worker).
+# Fed to ort-sys via ORT_LIB_LOCATION (MODULE.bazel annotation) — the same
+# provide-the-artifact pattern as vendor/ort-ios in xtask.
+filegroup(
+    name = "ort_macos_arm64",
+    srcs = ["vendor/ort-macos/aarch64-apple-darwin/libonnxruntime.a"],
+    visibility = ["//visibility:public"],
+)
+
+# Vendored STATIC onnxruntime for the iOS device slice (Apple G1). Same
+# provide-the-artifact pattern as macOS above; the .a lives inside the
+# committed xcframework at the ios-arm64 slice. Fed to ort-sys via
+# ORT_LIB_LOCATION (MODULE.bazel annotation).
+filegroup(
+    name = "ort_ios_arm64",
+    srcs = ["vendor/ort-ios/onnxruntime.xcframework/ios-arm64/libonnxruntime.a"],
+    visibility = ["//visibility:public"],
+)

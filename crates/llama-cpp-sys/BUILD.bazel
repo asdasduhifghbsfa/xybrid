@@ -1,0 +1,136 @@
+# GATE 4 — full xybrid-llama-sys, Bazel-native via Option A (committed bindings).
+# No build.rs, no bindgen, no libclang. build.rs's jobs are replaced by:
+#   llama compile -> //:llama (rules_foreign_cc)
+#   bindgen       -> COMMITTED src/bindings.rs (regenerated offline via cargo)
+#   wrapper.cpp   -> cc_library
+#   crate         -> rust_library linking those
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@xybrid_version//:version.bzl", "XYBRID_VERSION")
+
+# Full upstream notices retained as explicit native-package assembly inputs.
+filegroup(
+    name = "decision_notices",
+    srcs = ["NOTICE"],
+    visibility = ["//visibility:public"],
+)
+
+# Platforms with the vision (mtmd) backend: the wrapper compiles its mtmd
+# functions + the crate enables `vision`, and //:llama builds/installs libmtmd
+# for the same configs. Android (since #341) + desktop-linux (Flip 1 — the
+# shipped cargo CLI is platform-desktop = vision+huggingface, so the Bazel
+# artifact matches). Other platforms' committed bindings carry the mtmd
+# declarations but never call them (no libmtmd link).
+_VISION_PLATFORMS = [
+    "@rules_rs//rs/platforms/config:aarch64-linux-android",
+    "@rules_rs//rs/platforms/config:armv7-linux-androideabi",
+    "@rules_rs//rs/platforms/config:x86_64-linux-android",
+    "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu",
+    "@rules_rs//rs/platforms/config:aarch64-apple-darwin",  # Flip 2: macOS parity
+    "@rules_rs//rs/platforms/config:aarch64-apple-ios",  # Apple parity: iOS vision
+    "@rules_rs//rs/platforms/config:aarch64-apple-ios-sim",  # G4a: iOS simulator vision
+    "@rules_rs//rs/platforms/config:x86_64-pc-windows-gnu",  # Windows .exe parity
+    "@rules_rs//rs/platforms/config:x86_64-pc-windows-msvc",  # Flutter/cargokit parity
+]
+
+# First-party C++ shim: defines the _c-suffixed symbols the Rust bindings call.
+# Links llama (CcInfo from rules_foreign_cc) and carries the llama headers.
+# XYBRID_LLAMA_VISION (Android) compiles the mtmd wrapper functions; mtmd.h comes
+# from //:llama's include dir (installed by the Android mtmd build).
+cc_library(
+    name = "wrapper_cc",
+    copts = ["-std=c++17"] + select({
+        "@rules_rs//rs/platforms/config:wasm32-unknown-emscripten": ["-fexceptions"],
+        "//conditions:default": [],
+    }),
+    srcs = ["wrapper.cpp"],
+    hdrs = ["wrapper.h"],
+    defines = select({
+        cfg: ["XYBRID_LLAMA_VISION"]
+        for cfg in _VISION_PLATFORMS
+    } | {"//conditions:default": []}),
+    # Metal lane: the frameworks cargo's build.rs emits on apple (build.rs:
+    # 675-680). The Rust crates' #[link] attrs already pull Metal/Foundation/
+    # Accelerate; MetalKit exists ONLY here — ggml-metal.m needs it.
+    # Vulkan lane: four loader symbols ggml-vulkan calls directly, which
+    # the static archives leave undefined (everything else goes through
+    # vulkan-hpp's dynamic dispatcher). Cargo satisfies them with
+    # `rustc-link-lib=vulkan` + a $VULKAN_SDK/lib search path (build.rs:760,773);
+    # here they come from //bazel/vulkan:libvulkan.so, a stub built by our own
+    # toolchain, because the exec machine's real loader neither links against
+    # the hermetic sysroot nor exists on a remote worker (bazel/vulkan/
+    # vulkan_stub.c has the full story). The stub carries the real SONAME, so
+    # DT_NEEDED still says libvulkan.so.1 and the machine's real loader is what
+    # actually binds at runtime.
+    #
+    # `additional_linker_inputs` + `$(execpath)` rather than a bare path: that
+    # is what makes the file an input to the link action wherever it runs.
+    #
+    # NOTE that DT_NEEDED makes a Vulkan loader a hard runtime dependency of the
+    # produced binary — which is why the lane is opt-in and would ship as its
+    # own artifact, never as the default Linux CLI.
+    additional_linker_inputs = select({
+        "//:vulkan_enabled": ["//bazel/vulkan:libvulkan.so"],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "//:metal_enabled": [
+            "-framework Accelerate",
+            "-framework Metal",
+            "-framework MetalKit",
+            "-framework Foundation",
+        ],
+        "//:vulkan_enabled": [
+            "$(execpath //bazel/vulkan:libvulkan.so)",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = ["//:llama_decision_jinja"] + select({
+        "@rules_rs//rs/platforms/config:wasm32-unknown-emscripten": ["//:llama_browser"],
+        # --//:metal=true swaps in the Metal llama (a separate, local-pinned
+        # target — see //:llama_metal), --//:vulkan=true the Vulkan one.
+        # Everything above these selects is identical between the lanes by design.
+        "//:metal_enabled": ["//:llama_metal"],
+        "//:vulkan_enabled": ["//:llama_vulkan"],
+        "//bazel/ggml:cpu_variants_enabled": ["//:llama_android_dl"],
+        "//conditions:default": ["//:llama"],
+    }),
+)
+
+# The crate. `committed-bindings` makes lib.rs include! the committed
+# src/bindings.rs (no OUT_DIR / bindgen). Cargo builds do NOT enable it —
+# they stay on fresh $OUT_DIR bindgen output so `vision` (mtmd_*) and
+# llama.cpp bumps keep working there.
+rust_library(
+    name = "llama_cpp_sys",
+    version = XYBRID_VERSION,
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "bindings",
+        "committed-bindings",
+    ] + select({
+        cfg: ["vision"]  # mtmd re-exports; matches the wrapper define + libmtmd
+        for cfg in _VISION_PLATFORMS
+    } | {"//conditions:default": []}),
+    edition = "2021",
+    deps = [":wrapper_cc"] + select({
+        "@rules_rs//rs/platforms/config:wasm32-unknown-emscripten": ["//:llama_browser"],
+        "//:metal_enabled": ["//:llama_metal"],
+        "//:vulkan_enabled": ["//:llama_vulkan"],
+        "//bazel/ggml:cpu_variants_enabled": ["//:llama_android_dl"],
+        "//conditions:default": ["//:llama"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# Dir-basename alias so `//crates/llama-cpp-sys` (the label all_crate_deps()
+# emits for xybrid-core) resolves to the proven target above. NOTE: the package
+# is `xybrid-llama-sys` but its [lib] name is `llama_cpp_sys`, so the resolver's
+# auto-alias (`xybrid_llama_sys`, package-derived) diverges from the real crate
+# name — a -sys lib-name-override gotcha. It doesn't bite xybrid-core (which
+# imports the safe `xybrid_llama` wrapper, not the sys crate, by name).
+alias(
+    name = "llama-cpp-sys",
+    actual = ":llama_cpp_sys",
+    visibility = ["//visibility:public"],
+)

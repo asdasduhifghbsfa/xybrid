@@ -1,0 +1,151 @@
+---
+title: xybrid run
+description: 执行混合流水线
+---
+
+在当前设备上执行混合流水线。
+
+## 用法
+
+```bash
+xybrid run --config <path>
+xybrid run --pipeline <name>
+xybrid run --pipeline <name> --dry-run
+```
+
+## 选项
+
+| 选项 | 简写 | 说明 |
+|--------|-------|-------------|
+| `--config` | `-c` | 直接加载流水线 YAML 文件 |
+| `--pipeline` | `-p` | 在 `examples/` 目录下查找 `<name>.yml` |
+| `--bundle` | `-b` | 直接运行 `.xyb` Bundle 文件 |
+| `--input-text` | | 文本模型（LLM、TTS）的文本输入 |
+| `--input-audio` | | 音频模型（ASR）的音频文件路径 — 支持 WAV、MP3、OGG、FLAC |
+| `--target` | | 强制指定模型格式（`onnx`、`coreml`、`tflite`）；省略时自动检测 |
+| `--dry-run` | | 模拟路由决策但不执行推理 |
+| `--policy` | | 加载约束路由的策略 Bundle（YAML/JSON）— 见 [混合执行 › 策略](/docs/concepts/hybrid-execution#策略) |
+| `--trace` | | 启用执行追踪，输出火焰图与 LLM 指标 |
+| `--trace-export` | | 将追踪导出为 JSON 文件（Chrome trace 格式） |
+
+## 执行流程
+
+1. 将 YAML 解析为 `PipelineConfig`
+2. 执行策略 → 路由 → 推理的循环
+3. 打印各阶段延迟与路由摘要
+
+在 dry-run 模式下，CLI 会像真实运行一样在当前设备快照下决策第一个阶段（策略与路由），但不执行推理。后续阶段标记为未知：它们的输入是上一阶段的输出，在未执行时并不存在。
+
+## 示例
+
+### 从配置文件运行
+
+```bash
+xybrid run --config ./pipelines/voice-assistant.yaml
+```
+
+### 运行命名流水线
+
+```bash
+xybrid run --pipeline hiiipe
+```
+
+按以下顺序查找 `hiiipe.yml` 或 `hiiipe.yaml`：
+- `xybrid-cli/examples/`
+- `./examples/`
+
+### Dry Run（仅模拟）
+
+```bash
+xybrid run --pipeline hiiipe --dry-run
+```
+
+输出显示第一个阶段的决策，不执行推理：
+
+```
+  Stage 1 llm
+  Declared         target: auto
+  Provider         openai
+  Policy           ALLOWED
+  Reason           all policy checks passed
+  Routing          local (default_local)
+
+  Stage 2 tts
+  Policy           UNKNOWN
+  Routing          UNKNOWN
+  Output           upstream output unavailable without execution
+```
+
+### 使用策略与 Xybrid Platform
+
+主混合示例在设备端运行本地模型，并通过 Xybrid Platform 执行云端推理。
+设备端只需要 Xybrid API 密钥，上游提供商凭据配置在平台上。
+
+```bash
+XYBRID_API_KEY="<your-xybrid-api-key>" xybrid run \
+  -c crates/xybrid-cli/examples/hybrid-platform.yaml \
+  --policy crates/xybrid-cli/examples/policies/prefer-cloud.yaml \
+  --input-text "Summarise the plot of Dune in two sentences." -v
+```
+
+换成 `policies/local-only.yaml` 可让同一提示词留在设备上，换成 `policies/privacy.yaml`
+则按内容路由。`-v` 还会打印原始的 `routing_decision` JSON 行。
+
+使用 `--platform-url <base-url>` 可连接预发布或自托管平台。示例的云端模型是
+`openai/gpt-4o-mini`：平台使用 OpenRouter 规范 ID 指定前沿模型，对 `gpt-4o-mini`
+这样的短 ID 返回 404 `model_not_found`。
+
+### 直连提供商测试
+
+`crates/xybrid-cli/examples/hybrid-deepseek.yaml` 使用 `backend: direct` 和
+`DEEPSEEK_API_KEY` 直接调用 DeepSeek，可用于手动检查提供商连接。
+自动化策略路由测试使用回环地址上的模拟 DeepSeek 端点和测试凭据。
+
+## 示例输出
+
+```
+  Stage 1 llm
+  Routing          cloud
+  Reason           [local] policy_route_cloud: policy rule 'route_cloud_if_0' prefers cloud: true (confidence: 90%)
+  Backend          cloud:openai:gateway
+  Time             842ms
+  Output           Text
+
+    Dune follows Paul Atreides ...
+```
+
+## 流水线格式
+
+`run` 命令接受 YAML 格式的流水线定义：
+
+```yaml
+name: "voice-assistant"
+stages:
+  - whisper-tiny@1.0
+  - target: integration
+    provider: openai
+    model: openai/gpt-4o-mini
+  - kokoro-82m@0.1
+```
+
+## LLM 推理追踪
+
+当传入 `--trace` 且流水线包含 LLM 阶段时，CLI 会在输出后额外打印一个指标块：
+
+```
+📊 LLM Trace:
+------------------------------------------------------------
+  TTFT                  : 412 ms
+  Decode TPS            : 42.80 tok/s
+  Prefill TPS           : 184.20 tok/s
+  Wallclock TPS         : 38.10 tok/s
+  Mean ITL              : 14.30 ms
+  p95 ITL               : 28 ms
+  Emitted chunks        : 64
+  Tokens generated      : 64
+  Finish reason         : stop
+------------------------------------------------------------
+```
+
+这些值从输出 Envelope 的 metadata 中读取，由 LLM 适配器的流式路径填充。
+非 LLM 阶段（ASR、TTS、Embedding）不会输出这些字段，相应块将被跳过。

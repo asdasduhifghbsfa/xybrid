@@ -1,0 +1,1348 @@
+//! SDK local telemetry and OpenTelemetry integration tests.
+//!
+//! OTLP exports go to an in-process HTTP collector; no credentials or external
+//! service are needed. Real inference tests skip when their fixture is absent.
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use xybrid_core::execution_template::ModelMetadata;
+use xybrid_core::ir::{Envelope, EnvelopeKind};
+use xybrid_core::template_executor::TemplateExecutor;
+use xybrid_core::testing::model_fixtures;
+use xybrid_sdk::observability::{self, ObservabilityConfig};
+use xybrid_sdk::{publish_telemetry_event, register_telemetry_sender, TelemetryEvent};
+
+#[path = "support/otlp.rs"]
+mod otlp;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Serial lock for tests that touch the global execution listener or
+/// telemetry-sender registry. `cargo test` parallelises by default and
+/// one test's listener install would otherwise capture another test's
+/// emitted events, masking real regressions as vacuous passes. Mirrors
+/// the same discipline `xybrid-core::execution::listener::tests` uses.
+fn listener_test_lock() -> GlobalStateGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    observability::shutdown_observability(Duration::from_secs(5)).unwrap();
+    GlobalStateGuard { _lock: lock }
+}
+
+struct GlobalStateGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for GlobalStateGuard {
+    fn drop(&mut self) {
+        xybrid_sdk::clear_execution_listener();
+        let _ = observability::shutdown_observability(Duration::from_secs(5));
+    }
+}
+
+fn event(event_type: &str) -> TelemetryEvent {
+    TelemetryEvent {
+        event_type: event_type.to_string(),
+        stage_name: None,
+        target: None,
+        latency_ms: None,
+        error: None,
+        data: None,
+        timestamp_ms: now_ms(),
+    }
+}
+
+/// Create a dummy 28×28 grayscale image as a flat f32 vec (784 pixels).
+/// Draws a rough "1" digit shape for a semi-realistic input.
+fn mnist_input_envelope() -> Envelope {
+    let mut pixels = vec![0.0f32; 28 * 28];
+    // Draw a vertical line in columns 13-14, rows 4-24 (a rough "1")
+    for row in 4..24 {
+        for col in 13..15 {
+            pixels[row * 28 + col] = 255.0;
+        }
+    }
+    Envelope {
+        kind: EnvelopeKind::Embedding(pixels),
+        metadata: HashMap::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Exercise the actual SDK run path and flush the resulting OTLP trace.
+#[test]
+fn observability_e2e_with_mnist_inference() {
+    let _serial = listener_test_lock();
+    let Some(model_dir) = model_fixtures::model_or_skip("mnist") else {
+        return;
+    };
+    let (endpoint, rx, handle) = otlp::start_mock_ingest();
+    observability::init_observability(
+        ObservabilityConfig::otlp(otlp::trace_config(&endpoint))
+            .content(observability::ContentPolicy::metadata_only()),
+    )
+    .unwrap();
+    let (tx, events) = mpsc::channel();
+    register_telemetry_sender(tx);
+    let model = xybrid_sdk::ModelLoader::from_directory(&model_dir)
+        .unwrap()
+        .load()
+        .unwrap();
+    let result = model.run(&mnist_input_envelope(), None).unwrap();
+    match &result.envelope().kind {
+        EnvelopeKind::Embedding(probs) => {
+            assert_eq!(probs.len(), 10);
+            assert!((probs.iter().sum::<f32>() - 1.0).abs() < 0.01);
+        }
+        other => panic!("Expected Embedding output, got {:?}", other.as_str()),
+    }
+    let reference = result
+        .observation_ref()
+        .expect("the SDK returns its trace reference");
+    observability::flush_observability(Duration::from_secs(5)).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+    handle.join().unwrap();
+    assert!(otlp::spans(&body)
+        .iter()
+        .any(|span| span["traceId"] == reference.trace_id));
+    let completions: Vec<_> = events
+        .try_iter()
+        .filter(|event| event.event_type == "ModelComplete")
+        .collect();
+    assert_eq!(completions.len(), 1, "one local completion per inference");
+}
+
+/// Verify that telemetry events are published through the sender channel
+/// even without a remote endpoint. This does NOT require env vars.
+#[test]
+fn telemetry_local_event_publishing() {
+    let _serial = listener_test_lock();
+    let (tx, rx) = mpsc::channel::<TelemetryEvent>();
+    register_telemetry_sender(tx);
+
+    // Publish a few events
+    publish_telemetry_event(event("TestStart"));
+    publish_telemetry_event(event("TestComplete"));
+
+    // Small delay for channel delivery
+    std::thread::sleep(Duration::from_millis(50));
+
+    let mut collected: Vec<TelemetryEvent> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        collected.push(ev);
+    }
+
+    assert!(
+        collected.len() >= 2,
+        "Expected at least 2 events, got {}",
+        collected.len()
+    );
+    assert_eq!(collected[0].event_type, "TestStart");
+    assert_eq!(collected[1].event_type, "TestComplete");
+}
+
+/// Verify that telemetry events carry correct metadata when fields are set.
+#[test]
+fn telemetry_event_fields() {
+    let mut ev = event("StageComplete");
+    ev.stage_name = Some("preprocess".to_string());
+    ev.target = Some("local".to_string());
+    ev.latency_ms = Some(42);
+    ev.error = None;
+    ev.data = Some(r#"{"model":"mnist"}"#.to_string());
+
+    assert_eq!(ev.event_type, "StageComplete");
+    assert_eq!(ev.stage_name.as_deref(), Some("preprocess"));
+    assert_eq!(ev.target.as_deref(), Some("local"));
+    assert_eq!(ev.latency_ms, Some(42));
+    assert!(ev.error.is_none());
+    assert!(ev.timestamp_ms > 0);
+
+    // Round-trip through serde
+    let json = serde_json::to_string(&ev).unwrap();
+    let deser: TelemetryEvent = serde_json::from_str(&json).unwrap();
+    assert_eq!(deser.event_type, ev.event_type);
+    assert_eq!(deser.latency_ms, ev.latency_ms);
+}
+
+/// SDK identity and hardware attributes use the OTLP resource, independent
+/// of local event payloads. Publishing a local event must not create a span.
+#[test]
+fn observability_http_trace_includes_resource_identity() {
+    let _serial = listener_test_lock();
+    let (endpoint, rx, handle) = otlp::start_mock_ingest();
+    let config = otlp::trace_config(&endpoint)
+        .with_resource_attribute(observability::KeyValue::new(
+            "xybrid.device.chip",
+            "integration-chip",
+        ))
+        .with_resource_attribute(observability::KeyValue::new("xybrid.device.ram_gb", 64_i64));
+    observability::init_observability(
+        ObservabilityConfig::otlp(config)
+            .device_attributes(false)
+            .service("integration-test", Some("1.2.3".to_owned())),
+    )
+    .unwrap();
+    let (tx, local_events) = mpsc::channel();
+    register_telemetry_sender(tx);
+    publish_telemetry_event(event("DeviceProfileEvent"));
+    let op = observability::observer().start_inference(
+        observability::InferenceRequest::new("chat", "llama.cpp").with_model("tiny"),
+        observability::StartOptions::default(),
+    );
+    op.end();
+    observability::flush_observability(Duration::from_secs(5)).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+    handle.join().unwrap();
+    let attributes = &body["resourceSpans"][0]["resource"]["attributes"];
+    for (key, expected) in [
+        ("service.name", "integration-test"),
+        ("service.version", "1.2.3"),
+        ("xybrid.device.chip", "integration-chip"),
+        ("telemetry.sdk.name", "xybrid"),
+        ("xybrid.sdk.version", xybrid_sdk::SDK_VERSION),
+    ] {
+        assert_eq!(
+            otlp::attribute(attributes, key).unwrap()["stringValue"],
+            expected
+        );
+    }
+    assert_eq!(
+        otlp::attribute(attributes, "xybrid.device.ram_gb").unwrap()["intValue"],
+        "64"
+    );
+    assert!(
+        otlp::attribute(attributes, "host.name").is_none(),
+        "hostnames are never exported"
+    );
+    assert_eq!(
+        otlp::spans(&body).len(),
+        1,
+        "local events must not be converted to OTLP spans"
+    );
+    assert_eq!(observability::stats().unwrap().traces.exported, 1);
+    assert_eq!(
+        local_events.try_recv().unwrap().event_type,
+        "DeviceProfileEvent"
+    );
+    observability::shutdown_observability(Duration::from_secs(5)).unwrap();
+    assert!(!observability::is_enabled());
+    // The final counters stay readable until the next init; a flush and a
+    // repeated shutdown are no-ops.
+    let last = observability::stats().expect("the final counters stay readable");
+    assert_eq!((last.traces.exported, last.traces.pending), (1, 0));
+    observability::flush_observability(Duration::from_secs(5)).unwrap();
+    observability::shutdown_observability(Duration::from_secs(5)).unwrap();
+    assert_eq!(observability::stats(), Some(last));
+}
+
+/// Verify that `TemplateExecutor::execute` does **not** emit
+/// `ExecutionStarted` / `ExecutionCompleted` events.
+///
+/// All `execute*` methods on `TemplateExecutor` now use the silent guard
+/// (`ExecutionGuard::new_silent`) because the SDK wrappers
+/// (`XybridModel::run` / `run_async` / `run_streaming` and the chat-context
+/// variants) emit their own user-facing `ModelComplete` event with full
+/// attribution. The outer executor span emitting on top of that would
+/// surface as a duplicate noise row on the Traces dashboard.
+///
+/// The listener wiring itself is still exercised by the unit tests in
+/// `xybrid-core/src/execution/listener.rs` and by the `_emits_no_outer_`
+/// tests below.
+#[test]
+fn executor_execute_emits_no_outer_telemetry_events() {
+    use xybrid_core::execution::listener;
+
+    let _serial = listener_test_lock();
+
+    let Some(model_dir) = model_fixtures::model_or_skip("mnist") else {
+        return; // model not downloaded — skip gracefully
+    };
+
+    let metadata_path = model_dir.join("model_metadata.json");
+    let metadata: ModelMetadata =
+        serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+
+    let (tx, rx) = mpsc::channel::<TelemetryEvent>();
+    register_telemetry_sender(tx);
+
+    listener::set_execution_listener(|event| {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let telemetry_event = match event {
+            xybrid_sdk::ExecutionEvent::Started { model_id, method } => TelemetryEvent {
+                event_type: "ExecutionStarted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: None,
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Completed {
+                model_id,
+                method,
+                latency_ms,
+            } => TelemetryEvent {
+                event_type: "ExecutionCompleted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Failed {
+                model_id,
+                method,
+                latency_ms,
+                error,
+            } => TelemetryEvent {
+                event_type: "ExecutionFailed".to_string(),
+                // Match the production listener: surface model_id rather
+                // than method so error rows render with a meaningful
+                // operation column.
+                stage_name: Some(model_id.clone()),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: Some(error),
+                data: Some(format!(
+                    r#"{{"model":"{}","method":"{}"}}"#,
+                    model_id, method
+                )),
+                timestamp_ms,
+            },
+        };
+
+        publish_telemetry_event(telemetry_event);
+    });
+
+    let mut executor = TemplateExecutor::with_base_path(model_dir.to_str().unwrap());
+    let input = mnist_input_envelope();
+    let _output = executor
+        .execute(&metadata, &input, None)
+        .expect("MNIST inference should succeed");
+
+    std::thread::sleep(Duration::from_millis(50));
+    listener::clear_execution_listener();
+
+    let mut collected: Vec<TelemetryEvent> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        collected.push(ev);
+    }
+
+    let leaked: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| e.stage_name.as_deref() == Some("execute"))
+        .collect();
+
+    assert!(
+        leaked.is_empty(),
+        "executor.execute outer span must not emit telemetry events; leaked: {:?}",
+        leaked
+    );
+}
+
+/// Regression guard: `execute_streaming_with_context` must not emit
+/// `ExecutionStarted` / `ExecutionCompleted` events for its outer span.
+///
+/// A chat-context turn produced three Traces rows on the dashboard
+/// (outer `pipeline` / `execute_streaming_with_context`, inner LLM,
+/// and a phantom duplicate) because the outer executor span emitted
+/// its own `Started` / `Completed` events on top of the SDK's
+/// `ModelComplete`. The user-facing telemetry is the SDK event; the
+/// outer span is an executor implementation detail and must stay
+/// silent so the dashboard collapses each chat turn to one row.
+///
+/// Uses MNIST so the test doesn't require an LLM fixture — on a
+/// non-LLM model `execute_streaming_with_context` routes through the
+/// non-LLM streaming fallback, which has no inner `ExecutionGuard`
+/// either, so the captured event count is the cleanest possible
+/// signal for the outer-span suppression.
+#[test]
+fn execute_streaming_with_context_emits_no_outer_telemetry_events() {
+    use xybrid_core::conversation::ConversationContext;
+    use xybrid_core::execution::listener;
+
+    let _serial = listener_test_lock();
+
+    let Some(model_dir) = model_fixtures::model_or_skip("mnist") else {
+        return;
+    };
+
+    let metadata_path = model_dir.join("model_metadata.json");
+    let metadata: ModelMetadata =
+        serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+
+    // Observe TelemetryEvents over a local channel — same pattern as
+    // `automatic_execution_events` above.
+    let (tx, rx) = mpsc::channel::<TelemetryEvent>();
+    register_telemetry_sender(tx);
+
+    listener::set_execution_listener(|event| {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let telemetry_event = match event {
+            xybrid_sdk::ExecutionEvent::Started { model_id, method } => TelemetryEvent {
+                event_type: "ExecutionStarted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: None,
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Completed {
+                model_id,
+                method,
+                latency_ms,
+            } => TelemetryEvent {
+                event_type: "ExecutionCompleted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Failed {
+                model_id,
+                method,
+                latency_ms,
+                error,
+            } => TelemetryEvent {
+                event_type: "ExecutionFailed".to_string(),
+                stage_name: Some(model_id.clone()),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: Some(error),
+                data: Some(format!(
+                    r#"{{"model":"{}","method":"{}"}}"#,
+                    model_id, method
+                )),
+                timestamp_ms,
+            },
+        };
+
+        publish_telemetry_event(telemetry_event);
+    });
+
+    let mut executor = TemplateExecutor::with_base_path(model_dir.to_str().unwrap());
+    let input = mnist_input_envelope();
+    let ctx = ConversationContext::new();
+
+    let _ = executor
+        .execute_streaming_with_context(&metadata, &input, &ctx, Box::new(|_token| Ok(())), None)
+        .expect("MNIST execute_streaming_with_context should succeed via non-LLM fallback");
+
+    // Brief delay for channel delivery, then drain.
+    std::thread::sleep(Duration::from_millis(50));
+    listener::clear_execution_listener();
+
+    let mut collected: Vec<TelemetryEvent> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        collected.push(ev);
+    }
+
+    let outer_events: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| e.stage_name.as_deref() == Some("execute_streaming_with_context"))
+        .collect();
+
+    assert!(
+        outer_events.is_empty(),
+        "execute_streaming_with_context outer span must not emit telemetry events; \
+         leaked: {:?}",
+        outer_events
+    );
+}
+
+/// Regression guard for the broader scope of INF-159: non-context
+/// `executor.execute_streaming` must not emit `ExecutionStarted` /
+/// `ExecutionCompleted` events either. Same rationale as the chat-context
+/// test above — the SDK's `XybridModel::run_streaming` wrapper emits a
+/// `ModelComplete` with full attribution, so the outer executor span would
+/// be duplicate noise on the Traces dashboard.
+#[test]
+fn execute_streaming_emits_no_outer_telemetry_events() {
+    use xybrid_core::execution::listener;
+
+    let _serial = listener_test_lock();
+
+    let Some(model_dir) = model_fixtures::model_or_skip("mnist") else {
+        return;
+    };
+
+    let metadata_path = model_dir.join("model_metadata.json");
+    let metadata: ModelMetadata =
+        serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+
+    let (tx, rx) = mpsc::channel::<TelemetryEvent>();
+    register_telemetry_sender(tx);
+
+    listener::set_execution_listener(|event| {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let telemetry_event = match event {
+            xybrid_sdk::ExecutionEvent::Started { model_id, method } => TelemetryEvent {
+                event_type: "ExecutionStarted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: None,
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Completed {
+                model_id,
+                method,
+                latency_ms,
+            } => TelemetryEvent {
+                event_type: "ExecutionCompleted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Failed {
+                model_id,
+                method,
+                latency_ms,
+                error,
+            } => TelemetryEvent {
+                event_type: "ExecutionFailed".to_string(),
+                stage_name: Some(model_id.clone()),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: Some(error),
+                data: Some(format!(
+                    r#"{{"model":"{}","method":"{}"}}"#,
+                    model_id, method
+                )),
+                timestamp_ms,
+            },
+        };
+
+        publish_telemetry_event(telemetry_event);
+    });
+
+    let mut executor = TemplateExecutor::with_base_path(model_dir.to_str().unwrap());
+    let input = mnist_input_envelope();
+
+    let _ = executor
+        .execute_streaming(&metadata, &input, Box::new(|_token| Ok(())), None)
+        .expect("MNIST execute_streaming should succeed via non-LLM fallback");
+
+    std::thread::sleep(Duration::from_millis(50));
+    listener::clear_execution_listener();
+
+    let mut collected: Vec<TelemetryEvent> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        collected.push(ev);
+    }
+
+    let leaked: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| {
+            e.stage_name.as_deref() == Some("execute_streaming")
+                || e.stage_name.as_deref() == Some("execute")
+        })
+        .collect();
+
+    assert!(
+        leaked.is_empty(),
+        "execute_streaming / execute outer spans must not emit telemetry events; leaked: {:?}",
+        leaked
+    );
+}
+
+/// Regression guard: a chat-context LLM call must carry the `backend` and
+/// `quantization` cost-attribution labels somewhere in its captured span
+/// tree. Scoped recorders retain these adapter attributes for local tooling
+/// and SDK observation recorders export them on stage spans.
+///
+/// The subtle thing this is protecting against: the chat-context family
+/// in `execute_with_context_impl` / `execute_streaming_with_context_impl`
+/// dispatches directly to `execute_llm_with_messages` /
+/// `execute_llm_streaming_with_messages` without ever opening the outer
+/// `execute:<model>` span where the original cost-attribution stamps
+/// live. If a future refactor reroutes either of those inner functions
+/// off the helper that stamps `backend` + `quantization`, both columns
+/// blank out on every local LLM chat — the symptom is silent at the
+/// wire layer because the events still publish; the dashboard just
+/// shows two empty cells.
+///
+/// Skips gracefully when the GGUF fixture isn't downloaded so CI without
+/// `--features llm-llamacpp` and developers without the model on disk
+/// don't see spurious failures.
+#[cfg(feature = "llm-llamacpp")]
+#[test]
+fn chat_context_llm_call_carries_backend_and_quantization_on_spans() {
+    use xybrid_core::conversation::ConversationContext;
+    use xybrid_core::ir::MessageRole;
+    use xybrid_core::runtime_adapter::types::GenerationConfig;
+    use xybrid_core::tracing as core_tracing;
+
+    let _serial = listener_test_lock();
+
+    let Some(model_dir) = model_fixtures::model_or_skip("qwen2.5-0.5b-instruct") else {
+        return; // fixture not downloaded — skip gracefully
+    };
+
+    let metadata_path = model_dir.join("model_metadata.json");
+    let mut metadata: ModelMetadata =
+        serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+
+    // Pin the backend hint so the test asserts the SDK plumbing rather
+    // than whether the published bundle metadata happened to carry it.
+    // A separate concern (bundle hygiene) tracks getting every GGUF
+    // bundle's `metadata.backend` populated at pack time.
+    metadata
+        .metadata
+        .insert("backend".to_string(), serde_json::json!("llamacpp"));
+
+    // Capture only this call's stages on its thread.
+    let capture = core_tracing::capture();
+
+    let mut executor = TemplateExecutor::with_base_path(model_dir.to_str().unwrap());
+    let input = Envelope::new(EnvelopeKind::Text("hi".to_string())).with_role(MessageRole::User);
+    let ctx = ConversationContext::new();
+
+    // Keep generation tiny — we only need the call to exit cleanly so
+    // the LLM span closes and its metadata flushes into the collector.
+    let gen_config = GenerationConfig {
+        max_tokens: 4,
+        ..GenerationConfig::default()
+    };
+
+    let _ = executor
+        .execute_with_context(&metadata, &input, &ctx, Some(&gen_config))
+        .expect("chat-context LLM call should succeed");
+
+    let stages = capture.stages_json();
+    let spans = stages
+        .get("spans")
+        .and_then(|v| v.as_array())
+        .expect("stages should have a spans array");
+
+    let any_span_carries = |key: &str| -> bool {
+        spans.iter().any(|s| {
+            s.get("metadata")
+                .and_then(|m| m.get(key))
+                .and_then(|v| v.as_str())
+                .is_some()
+        })
+    };
+
+    assert!(
+        any_span_carries("backend"),
+        "chat-context LLM call must stamp `backend` onto some span — the chat-context \
+         dispatch bypasses the outer `execute:<model>` span, so the inner LLM span has \
+         to carry it. Spans captured: {:#}",
+        stages
+    );
+    assert!(
+        any_span_carries("quantization"),
+        "chat-context LLM call must stamp `quantization` onto some span — same \
+         rationale as `backend`. Spans captured: {:#}",
+        stages
+    );
+}
+
+/// Regression guard: `XybridModel::run_streaming` must emit exactly one
+/// `ModelComplete` event per turn — no `PipelineComplete`, no leaked
+/// `ExecutionStarted` / `ExecutionCompleted` from the outer execute
+/// guard, no synthetic per-token publishes. Direct-SDK streaming is the
+/// reference shape the pipeline-level streaming paths should mirror.
+///
+/// Both the SDK telemetry channel and the inner `ExecutionEvent`
+/// listener are wired up here so any future regression that re-emits
+/// outer-span `Started` / `Completed` rows trips the assert immediately.
+#[cfg(feature = "llm-llamacpp")]
+#[test]
+fn xybrid_model_run_streaming_emits_one_model_complete_event() {
+    use xybrid_core::execution::listener;
+    use xybrid_core::runtime_adapter::types::GenerationConfig;
+
+    let _serial = listener_test_lock();
+
+    let Some(model_dir) = model_fixtures::model_or_skip("qwen2.5-0.5b-instruct") else {
+        return; // fixture not present — skip gracefully
+    };
+
+    // SDK-level TelemetryEvent channel.
+    let (tx, rx) = mpsc::channel::<TelemetryEvent>();
+    register_telemetry_sender(tx);
+
+    // Inner `ExecutionEvent`s (Started / Completed / Failed) — converted
+    // to TelemetryEvents and published into the same channel so we see
+    // ALL noise sources in one stream. Mirrors the listener wiring in
+    // `executor_execute_emits_no_outer_telemetry_events`.
+    listener::set_execution_listener(|event| {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let telemetry_event = match event {
+            xybrid_sdk::ExecutionEvent::Started { model_id, method } => TelemetryEvent {
+                event_type: "ExecutionStarted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: None,
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Completed {
+                model_id,
+                method,
+                latency_ms,
+            } => TelemetryEvent {
+                event_type: "ExecutionCompleted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Failed {
+                model_id,
+                method,
+                latency_ms,
+                error,
+            } => TelemetryEvent {
+                event_type: "ExecutionFailed".to_string(),
+                stage_name: Some(model_id.clone()),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: Some(error),
+                data: Some(format!(
+                    r#"{{"model":"{}","method":"{}"}}"#,
+                    model_id, method
+                )),
+                timestamp_ms,
+            },
+        };
+
+        publish_telemetry_event(telemetry_event);
+    });
+
+    let model = xybrid_sdk::ModelLoader::from_directory(&model_dir)
+        .expect("loader should build from directory")
+        .load()
+        .expect("qwen2.5-0.5b-instruct should load");
+
+    let gen_config = GenerationConfig {
+        max_tokens: 4,
+        ..GenerationConfig::default()
+    };
+
+    let input = Envelope::new(EnvelopeKind::Text("hi".to_string()));
+
+    let _result = model
+        .run_streaming(&input, Some(&gen_config), |_token| Ok(()))
+        .expect("run_streaming should succeed");
+
+    // Give async drains a moment to flush.
+    std::thread::sleep(Duration::from_millis(100));
+    listener::clear_execution_listener();
+
+    let mut collected: Vec<TelemetryEvent> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        collected.push(ev);
+    }
+
+    let model_completes: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| e.event_type == "ModelComplete")
+        .collect();
+    assert_eq!(
+        model_completes.len(),
+        1,
+        "XybridModel::run_streaming must emit exactly one ModelComplete \
+         per turn. Captured {} total events: {:#?}",
+        collected.len(),
+        collected
+    );
+    let mc = model_completes[0];
+    assert_eq!(
+        mc.stage_name.as_deref(),
+        Some("qwen2.5-0.5b-instruct"),
+        "ModelComplete stage_name should be the model id; got {:?}",
+        mc.stage_name
+    );
+    assert_eq!(
+        mc.target.as_deref(),
+        Some("local"),
+        "ModelComplete target should be `local` for on-device streaming; got {:?}",
+        mc.target
+    );
+    assert!(
+        mc.latency_ms.is_some(),
+        "ModelComplete must carry latency_ms; got None"
+    );
+
+    // No outer-span leakage — silent-guard contract.
+    let leaked_outer: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| {
+            e.event_type == "ExecutionStarted"
+                || e.event_type == "ExecutionCompleted"
+                || e.event_type == "PipelineStart"
+                || e.event_type == "PipelineComplete"
+        })
+        .collect();
+    assert!(
+        leaked_outer.is_empty(),
+        "XybridModel::run_streaming must not emit outer-span Started/Completed \
+         or pipeline-frame events. Leaked: {:#?}",
+        leaked_outer
+    );
+}
+
+/// Regression guard: `Xybrid::run_pipeline_streaming` on the
+/// streaming-fast-path branch (explicit `target: device` in YAML, route
+/// resolves to `ResolvedTarget::Device`, `route.can_stream_locally =
+/// true`) must emit exactly one `ModelComplete` per turn alongside the
+/// expected `PolicyEvaluated` + `RoutingDecided` routing-decision events.
+///
+/// Before the fix this path was silent at the wire — the routing
+/// metadata fired but no completion event ever published, so calls that
+/// took the streaming-fast-path branch were invisible to billing,
+/// cost-attribution, and the Traces dashboard's per-turn row.
+#[cfg(feature = "llm-llamacpp")]
+#[test]
+fn pipeline_streaming_fast_path_emits_one_model_complete_event() {
+    use xybrid_core::execution::listener;
+
+    let _serial = listener_test_lock();
+
+    // `model_or_skip` is the gate that exits early when the fixture
+    // hasn't been downloaded. The returned path is not consumed
+    // directly here — the YAML below references the model by registry
+    // name and the cache provider resolves it.
+    let Some(_model_dir) = model_fixtures::model_or_skip("qwen2.5-0.5b-instruct") else {
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel::<TelemetryEvent>();
+    register_telemetry_sender(tx);
+
+    listener::set_execution_listener(|event| {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let telemetry_event = match event {
+            xybrid_sdk::ExecutionEvent::Started { model_id, method } => TelemetryEvent {
+                event_type: "ExecutionStarted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: None,
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Completed {
+                model_id,
+                method,
+                latency_ms,
+            } => TelemetryEvent {
+                event_type: "ExecutionCompleted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Failed {
+                model_id,
+                method,
+                latency_ms,
+                error,
+            } => TelemetryEvent {
+                event_type: "ExecutionFailed".to_string(),
+                stage_name: Some(model_id.clone()),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: Some(error),
+                data: Some(format!(
+                    r#"{{"model":"{}","method":"{}"}}"#,
+                    model_id, method
+                )),
+                timestamp_ms,
+            },
+        };
+
+        publish_telemetry_event(telemetry_event);
+    });
+
+    // Minimal local-only single-stage pipeline. Explicit `target: device`
+    // is what flips `can_stream_locally = true` in
+    // `resolve_streaming_fast_path_route` — without it the route default
+    // is `Auto`, which (in the absence of cloud config / device signals
+    // in the test environment) bails to the non-streaming fallback. We
+    // want the happy-path streaming-fast-path branch here.
+    let yaml = "name: \"streaming-diagnostic\"\n\
+                stages:\n  - model: qwen2.5-0.5b-instruct\n    target: device\n";
+
+    let input = Envelope::new(EnvelopeKind::Text("hi".to_string()));
+
+    let _result = xybrid_sdk::Xybrid::run_pipeline_streaming(yaml, &input, Box::new(|_| Ok(())))
+        .expect("run_pipeline_streaming should succeed");
+
+    std::thread::sleep(Duration::from_millis(100));
+    listener::clear_execution_listener();
+
+    let mut collected: Vec<TelemetryEvent> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        collected.push(ev);
+    }
+
+    let model_completes: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| e.event_type == "ModelComplete")
+        .collect();
+    assert_eq!(
+        model_completes.len(),
+        1,
+        "streaming-fast-path must emit exactly one ModelComplete per turn. \
+         Captured {} total events: {:#?}",
+        collected.len(),
+        collected
+    );
+    let mc = model_completes[0];
+    assert_eq!(
+        mc.stage_name.as_deref(),
+        Some("qwen2.5-0.5b-instruct"),
+        "ModelComplete stage_name should be the model id; got {:?}",
+        mc.stage_name
+    );
+    assert_eq!(
+        mc.target.as_deref(),
+        Some("local"),
+        "ModelComplete target should be `local` for on-device streaming; got {:?}",
+        mc.target
+    );
+    assert!(
+        mc.latency_ms.is_some(),
+        "ModelComplete must carry latency_ms; got None"
+    );
+
+    // The streaming-fast-path branch returns before reaching the
+    // pipeline-level run_with_options publish, so neither a
+    // PipelineComplete nor any outer-span Started/Completed should
+    // appear on this trace.
+    let leaked: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| {
+            e.event_type == "PipelineStart"
+                || e.event_type == "PipelineComplete"
+                || e.event_type == "ExecutionStarted"
+                || e.event_type == "ExecutionCompleted"
+                || e.event_type == "StageStart"
+                || e.event_type == "StageComplete"
+        })
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "streaming-fast-path must not emit pipeline-frame / outer-span \
+         events alongside the ModelComplete. Leaked: {:#?}",
+        leaked
+    );
+}
+
+/// Regression guard: when the streaming fast path's
+/// `route.can_stream_locally` evaluates to `false` (e.g. in the standard
+/// test environment where the authority routes to cloud under
+/// stress-throttle conditions), `Xybrid::run_pipeline_streaming` bails to
+/// `pipeline.run_with_options`. That path went through the full
+/// orchestrator-pipeline execution chain, which used to emit
+/// `PipelineStart` / `StageStart` / `ExecutionStarted` /
+/// `ExecutionCompleted` / `StageComplete` plus a duplicate
+/// `PipelineComplete` on top of the SDK wrapper's own — 9 wire events
+/// for a single user turn. The bridge filter at
+/// `publish_orchestrator_event` now drops the pipeline-frame /
+/// per-stage success-path events, leaving the wire shape at the same
+/// three events the streaming-fast-path branch produces: routing
+/// metadata + the SDK's single completion event.
+#[cfg(feature = "llm-llamacpp")]
+#[test]
+fn pipeline_streaming_fallback_emits_bounded_event_shape() {
+    use xybrid_core::execution::listener;
+
+    let _serial = listener_test_lock();
+
+    let Some(_model_dir) = model_fixtures::model_or_skip("qwen2.5-0.5b-instruct") else {
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel::<TelemetryEvent>();
+    register_telemetry_sender(tx);
+
+    listener::set_execution_listener(|event| {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let telemetry_event = match event {
+            xybrid_sdk::ExecutionEvent::Started { model_id, method } => TelemetryEvent {
+                event_type: "ExecutionStarted(listener)".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: None,
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Completed {
+                model_id,
+                method,
+                latency_ms,
+            } => TelemetryEvent {
+                event_type: "ExecutionCompleted(listener)".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Failed {
+                model_id,
+                method,
+                latency_ms,
+                error,
+            } => TelemetryEvent {
+                event_type: "ExecutionFailed(listener)".to_string(),
+                stage_name: Some(model_id.clone()),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: Some(error),
+                data: Some(format!(
+                    r#"{{"model":"{}","method":"{}"}}"#,
+                    model_id, method
+                )),
+                timestamp_ms,
+            },
+        };
+
+        publish_telemetry_event(telemetry_event);
+    });
+
+    // No `target: device` — forces the streaming fast path to bail and
+    // route through `pipeline.run_with_options`, exercising the
+    // orchestrator's full pipeline-execution event chain.
+    let yaml = "name: \"streaming-fallback-diagnostic\"\n\
+                stages:\n  - model: qwen2.5-0.5b-instruct\n";
+
+    let input = Envelope::new(EnvelopeKind::Text("hi".to_string()));
+
+    // Ignore the result: fallback path may error out in test env when
+    // the cloud target isn't reachable; we only care about the events
+    // captured up to that point.
+    let _ = xybrid_sdk::Xybrid::run_pipeline_streaming(yaml, &input, Box::new(|_| Ok(())));
+
+    std::thread::sleep(Duration::from_millis(100));
+    listener::clear_execution_listener();
+
+    let mut collected: Vec<TelemetryEvent> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        collected.push(ev);
+    }
+
+    // No pipeline-frame / per-stage success-path noise should reach
+    // the wire on this path — bridge filter at
+    // `publish_orchestrator_event` drops them. Errors (`StageError`,
+    // `ExecutionFailed`) still pass through if they fire.
+    let leaked: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "PipelineStart"
+                    | "StageStart"
+                    | "StageComplete"
+                    | "ExecutionStarted"
+                    | "ExecutionCompleted"
+            )
+        })
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "orchestrator pipeline-frame / per-stage success events must not \
+         reach the wire — they duplicate the SDK's own completion event \
+         and produce dashboard row fan-out. Leaked: {:#?}",
+        leaked
+    );
+
+    // At most one `PipelineComplete` per turn. The orchestrator's
+    // version was the duplicate; the SDK wrapper at
+    // `Pipeline::run_with_options` is the wire-authoritative one
+    // (better stage-name attribution for single-stage pipelines).
+    let pipeline_completes: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| e.event_type == "PipelineComplete")
+        .collect();
+    assert!(
+        pipeline_completes.len() <= 1,
+        "fallback path must emit at most one PipelineComplete per turn; \
+         got {}: {:#?}",
+        pipeline_completes.len(),
+        pipeline_completes
+    );
+}
+
+/// Regression guard: `XybridModel::warmup` must emit exactly one
+/// `ModelWarmup` telemetry event per warmup pass — distinct from
+/// `ModelComplete` so the Traces dashboard can render it with a
+/// `warmup` badge and default-filter it out of cost-attribution
+/// rollups. Carries the same attribution fields (`stage_name`,
+/// `target`, `latency_ms`) as a real inference's completion event.
+///
+/// Before this contract landed, `warmup` delegated to `self.run`,
+/// which emitted `ModelComplete` — making warmups indistinguishable
+/// from real inferences on the wire and inflating cost-attribution
+/// rollups with synthetic warmup runs.
+#[cfg(feature = "llm-llamacpp")]
+#[test]
+fn xybrid_model_warmup_emits_one_model_warmup_event() {
+    use xybrid_core::execution::listener;
+
+    let _serial = listener_test_lock();
+
+    let Some(model_dir) = model_fixtures::model_or_skip("qwen2.5-0.5b-instruct") else {
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel::<TelemetryEvent>();
+    register_telemetry_sender(tx);
+
+    listener::set_execution_listener(|event| {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let telemetry_event = match event {
+            xybrid_sdk::ExecutionEvent::Started { model_id, method } => TelemetryEvent {
+                event_type: "ExecutionStarted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: None,
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Completed {
+                model_id,
+                method,
+                latency_ms,
+            } => TelemetryEvent {
+                event_type: "ExecutionCompleted".to_string(),
+                stage_name: Some(method),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: None,
+                data: Some(format!(r#"{{"model":"{}"}}"#, model_id)),
+                timestamp_ms,
+            },
+            xybrid_sdk::ExecutionEvent::Failed {
+                model_id,
+                method,
+                latency_ms,
+                error,
+            } => TelemetryEvent {
+                event_type: "ExecutionFailed".to_string(),
+                stage_name: Some(model_id.clone()),
+                target: Some("device".to_string()),
+                latency_ms: Some(latency_ms as u32),
+                error: Some(error),
+                data: Some(format!(
+                    r#"{{"model":"{}","method":"{}"}}"#,
+                    model_id, method
+                )),
+                timestamp_ms,
+            },
+        };
+
+        publish_telemetry_event(telemetry_event);
+    });
+
+    let model = xybrid_sdk::ModelLoader::from_directory(&model_dir)
+        .expect("loader should build from directory")
+        .load()
+        .expect("qwen2.5-0.5b-instruct should load");
+
+    model.warmup().expect("warmup should succeed");
+
+    std::thread::sleep(Duration::from_millis(100));
+    listener::clear_execution_listener();
+
+    let mut collected: Vec<TelemetryEvent> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        collected.push(ev);
+    }
+
+    let warmups: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| e.event_type == "ModelWarmup")
+        .collect();
+    assert_eq!(
+        warmups.len(),
+        1,
+        "XybridModel::warmup must emit exactly one ModelWarmup per call. \
+         Captured {} total events: {:#?}",
+        collected.len(),
+        collected
+    );
+    let warmup = warmups[0];
+    assert_eq!(
+        warmup.stage_name.as_deref(),
+        Some("qwen2.5-0.5b-instruct"),
+        "ModelWarmup stage_name should be the model id; got {:?}",
+        warmup.stage_name
+    );
+    assert_eq!(
+        warmup.target.as_deref(),
+        Some("local"),
+        "ModelWarmup target should be `local`; got {:?}",
+        warmup.target
+    );
+    assert!(
+        warmup.latency_ms.is_some_and(|ms| ms > 0),
+        "ModelWarmup must carry positive latency_ms; got {:?}",
+        warmup.latency_ms
+    );
+
+    // No `ModelComplete` should fire on a warmup pass — the warmup is a
+    // distinct event category, not a real inference completion.
+    let model_completes: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| e.event_type == "ModelComplete")
+        .collect();
+    assert!(
+        model_completes.is_empty(),
+        "warmup must NOT emit ModelComplete — that would inflate \
+         cost-attribution rollups with synthetic warmup runs. Leaked: {:#?}",
+        model_completes
+    );
+
+    // No outer-span or pipeline-frame leakage either.
+    let leaked_outer: Vec<&TelemetryEvent> = collected
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "ExecutionStarted"
+                    | "ExecutionCompleted"
+                    | "PipelineStart"
+                    | "PipelineComplete"
+                    | "StageStart"
+                    | "StageComplete"
+            )
+        })
+        .collect();
+    assert!(
+        leaked_outer.is_empty(),
+        "warmup must not emit outer-span Started/Completed or pipeline-frame \
+         events alongside the ModelWarmup. Leaked: {:#?}",
+        leaked_outer
+    );
+}
+
+/// Warmup records its own scoped trace, restores the caller's recorder, and
+/// leaves no warmup stages to pollute the next operation's capture.
+#[cfg(feature = "llm-llamacpp")]
+#[test]
+fn xybrid_model_warmup_restores_caller_trace_scope() {
+    use xybrid_core::tracing as core_tracing;
+    let _serial = listener_test_lock();
+    let Some(model_dir) = model_fixtures::model_or_skip("qwen2.5-0.5b-instruct") else {
+        return;
+    };
+    let model = xybrid_sdk::ModelLoader::from_directory(&model_dir)
+        .unwrap()
+        .load()
+        .unwrap();
+    let capture = core_tracing::capture();
+    {
+        let _stage = core_tracing::SpanGuard::new("before-warmup");
+    }
+    model.warmup().expect("warmup should succeed");
+    {
+        let _stage = core_tracing::SpanGuard::new("after-warmup");
+    }
+    let stages = capture.stages_json();
+    let names: Vec<_> = stages["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|span| span["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["before-warmup", "after-warmup"],
+        "warmup must isolate its stages and restore the caller's recorder"
+    );
+}
+
+/// Smoke test: MNIST inference works without telemetry (no env vars needed).
+/// Ensures the model fixture is valid and the execution pipeline doesn't panic.
+#[test]
+fn mnist_inference_smoke_test() {
+    let _serial = listener_test_lock();
+    let Some(model_dir) = model_fixtures::model_or_skip("mnist") else {
+        return; // model not downloaded — skip gracefully
+    };
+
+    let metadata_path = model_dir.join("model_metadata.json");
+    let metadata: ModelMetadata =
+        serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+
+    let mut executor = TemplateExecutor::with_base_path(model_dir.to_str().unwrap());
+    let input = mnist_input_envelope();
+
+    let output = executor
+        .execute(&metadata, &input, None)
+        .expect("MNIST inference should succeed");
+
+    match &output.kind {
+        EnvelopeKind::Embedding(probs) => {
+            assert_eq!(probs.len(), 10);
+        }
+        other => panic!("Expected Embedding output, got {:?}", other.as_str()),
+    }
+}

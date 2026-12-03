@@ -1,0 +1,279 @@
+//! Cloud fallback demo: a local LLM stream aborts under simulated memory
+//! pressure and seamlessly continues on a cloud target as one continuous
+//! token stream.
+//!
+//! # Prerequisites
+//!
+//! 1. Cache the local model once so `ModelLoader::from_registry` resolves it
+//!    without a download:
+//!
+//!    ```bash
+//!    xybrid run --model qwen2.5-0.5b-instruct --input-text "warmup"
+//!    ```
+//!
+//!    **Avoid thinking-mode LLMs** (qwen 3.x, deepseek-r1, etc.) for this demo:
+//!    the SDK's streaming filter buffers `<think>…</think>` blocks, so a
+//!    thinking model can spend the full token budget reasoning and never emit
+//!    a "safe" chunk — which also starves `AbortState::check_before_token`,
+//!    so the seam never fires. Tracked separately as a deeper abort-path bug.
+//!
+//! 2. Have a Xybrid gateway reachable on the OpenAI-compatible
+//!    `/v1/chat/completions` endpoint. By default the demo points at
+//!    `http://localhost:3001/v1`, which is the local-dev port the Xybrid
+//!    gateway listens on. The gateway routes on `model` alone: frontier
+//!    models by their canonical OpenRouter id (a local platform serves them
+//!    only with `OPENROUTER_API_KEY` set), Xybrid-hosted models by their
+//!    xycloud id. An unlisted id gets `404 model_not_found` if the catalog
+//!    is known, or `502` if it is unavailable. The demo sends `model = "openai/gpt-4o-mini"`;
+//!    pick another id from the gateway's `GET /v1/models` below if you like.
+//!
+//!    Authenticate to the gateway with a Xybrid API key — mint one in
+//!    your Xybrid account and export it:
+//!
+//!    ```bash
+//!    export XYBRID_API_KEY=sk_live_…
+//!    ```
+//!
+//!    Credentials are scoped to the destination: the Xybrid key is sent
+//!    automatically only to the *configured platform gateway* origin. To
+//!    point the demo at a staging / self-hosted gateway and keep the key
+//!    flowing, configure the platform gateway itself rather than just the
+//!    adapter URL:
+//!
+//!    ```bash
+//!    export XYBRID_GATEWAY_URL=https://your-gateway.example.com/v1
+//!    ```
+//!
+//!    `XYBRID_CLOUD_URL` still overrides the adapter's URL alone; a URL
+//!    that is not the platform origin is then called anonymously unless you
+//!    add an `api_key` entry to the envelope metadata. The cloud client
+//!    appends `/chat/completions`, so either URL must end at the API version
+//!    prefix (`…/v1`), not the bare host.
+//!
+//! # Run
+//!
+//! ```bash
+//! cargo run -p xybrid-sdk --example cloud_fallback_demo \
+//!   --features platform-macos,dev-tools,llm-llamacpp
+//! ```
+//!
+//! On Linux/Windows replace `platform-macos` with `platform-desktop`. On
+//! Android the demo is not supported (the streaming abort uses Metal-bound
+//! types). The `llm-llamacpp` feature is required for local llama.cpp
+//! execution; the platform preset already enables it transitively.
+//!
+//! # What the demo proves
+//!
+//! - The local LLM streams a few tokens normally.
+//! - A staged resource provider flips device state to `MemoryPressure::Critical`
+//!   after 3 reads, tripping the configured `AbortPolicy`.
+//! - The SDK's `run_streaming_with_fallback` catches the typed
+//!   `CloudFallbackAbort` and re-runs the original prompt on the cloud adapter.
+//! - The same `on_token` callback receives both legs' tokens, with a clearly
+//!   labelled `↘ cloud fallback (<reason>) ↘` seam between them.
+//! - `LocalAborted` and `CloudRetry` telemetry events share a single
+//!   `correlation_id`, captured in the printed summary.
+//!
+//! The wrapper records the local abort outcome for `LocalAuthority` routing
+//! feedback. A separate routing demo should exercise direct-to-cloud hysteresis;
+//! this example focuses on the visible abort-and-retry seam.
+
+use std::env;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use xybrid_core::device::{MemoryPressure, ResourceSnapshot};
+use xybrid_core::ir::{Envelope, EnvelopeKind};
+use xybrid_core::orchestrator::authority::test_seams::StagedResourceProvider;
+use xybrid_core::runtime_adapter::types::PartialToken;
+use xybrid_core::runtime_adapter::CloudRuntimeAdapter;
+use xybrid_sdk::run_options::{AbortPolicy, AbortSignal, RunOptions};
+use xybrid_sdk::{ModelLoader, SeamInfo};
+
+#[path = "support/observability.rs"]
+mod observability_support;
+
+const PROMPT: &str = "Write a short story about a lighthouse keeper who learns to brew tea.";
+const LOCAL_MODEL_ID: &str = "qwen2.5-0.5b-instruct";
+const NORMAL_READS_BEFORE_PRESSURE: usize = 3;
+
+fn critical_snapshot() -> ResourceSnapshot {
+    let mut snap = ResourceSnapshot::unknown();
+    snap.memory_pressure = MemoryPressure::Critical;
+    snap
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let total_start = Instant::now();
+
+    println!("═══════════════════════════════════════════════════════════════════");
+    println!("  Xybrid Cloud Fallback Demo");
+    println!("═══════════════════════════════════════════════════════════════════");
+    println!();
+    println!("  Prompt: {}", PROMPT);
+    println!();
+
+    let export = observability_support::configure("cloud-fallback-demo")?;
+    println!();
+
+    // 1. Load the local model. The user is expected to have run
+    //    `xybrid run --model qwen2.5-0.5b-instruct ...` once to populate the cache.
+    //    Use a non-thinking-mode LLM here — see the docstring at the top of
+    //    this file for why qwen 3.x and similar break the streaming filter.
+    let load_start = Instant::now();
+    let model = ModelLoader::from_registry(LOCAL_MODEL_ID).load()?;
+    println!(
+        "  Loaded {} (local) in {:?}",
+        LOCAL_MODEL_ID,
+        load_start.elapsed()
+    );
+
+    // 2. Stress-injecting resource provider: emit `Normal` for the first
+    //    `NORMAL_READS_BEFORE_PRESSURE` snapshot reads, then `Critical`
+    //    forever. Throttled snapshot reads in `AbortState` mean each read
+    //    represents ~500 ms of run time, so the local leg streams a few
+    //    visible tokens before the abort fires.
+    let provider = Arc::new(StagedResourceProvider::new(
+        NORMAL_READS_BEFORE_PRESSURE,
+        critical_snapshot(),
+    ));
+
+    // 3. Cloud adapter. Default to the local Xybrid gateway's
+    //    `/v1/chat/completions` endpoint (port 3001 in local dev).
+    //    Override via `XYBRID_CLOUD_URL` for staging, production, or any
+    //    OpenAI-compatible endpoint. The cloud client appends
+    //    `/chat/completions`, so the URL must end at the API version
+    //    prefix (e.g. `…/v1`).
+    let cloud_url =
+        env::var("XYBRID_CLOUD_URL").unwrap_or_else(|_| "http://localhost:3001/v1".to_string());
+    let cloud_adapter = CloudRuntimeAdapter::with_gateway(&cloud_url);
+
+    // 4. Run options: stop the local leg on `MemoryPressure::Critical`,
+    //    permit cloud fallback, deny grace tokens (so the abort fires on the
+    //    very next token after pressure trips).
+    let options = RunOptions::new()
+        .with_abort_policy(
+            AbortPolicy::default()
+                .stop_on(AbortSignal::MemoryPressureCritical)
+                .with_cloud_fallback(true)
+                .with_max_grace_tokens(0),
+        )
+        .with_resource_provider(provider);
+
+    // 5. Envelope. Carries the prompt and the cloud-side routing metadata
+    //    `CloudRuntimeAdapter::execute_streaming` will read on the retry leg.
+    //    The local leg ignores the cloud-only keys.
+    let mut envelope = Envelope::new(EnvelopeKind::Text(PROMPT.to_string()));
+    // The gateway routes on `model` alone; `provider` labels the SDK trace.
+    envelope
+        .metadata
+        .insert("provider".to_string(), "openai".to_string());
+    envelope
+        .metadata
+        .insert("model".to_string(), "openai/gpt-4o-mini".to_string());
+    envelope
+        .metadata
+        .insert("max_tokens".to_string(), "200".to_string());
+    envelope.metadata.insert(
+        "system_prompt".to_string(),
+        "You are a concise storyteller.".to_string(),
+    );
+
+    // 6. Shared state for terminal output: a target flag (toggled when the
+    //    seam fires) and per-leg token counters.
+    let on_cloud = Arc::new(AtomicBool::new(false));
+    let local_tokens = Arc::new(Mutex::new(0u32));
+    let cloud_tokens = Arc::new(Mutex::new(0u32));
+    let captured_seam: Arc<Mutex<Option<SeamInfo>>> = Arc::new(Mutex::new(None));
+
+    let on_cloud_for_token = on_cloud.clone();
+    let local_tokens_for_token = local_tokens.clone();
+    let cloud_tokens_for_token = cloud_tokens.clone();
+    let mut on_token =
+        move |token: PartialToken| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if on_cloud_for_token.load(Ordering::SeqCst) {
+                let mut count = cloud_tokens_for_token.lock().unwrap();
+                if *count == 0 {
+                    print!("[cloud] ");
+                }
+                *count += 1;
+            } else {
+                let mut count = local_tokens_for_token.lock().unwrap();
+                if *count == 0 {
+                    print!("[device] ");
+                }
+                *count += 1;
+            }
+            print!("{}", token.token);
+            std::io::stdout().flush().ok();
+            Ok(())
+        };
+
+    let on_cloud_for_seam = on_cloud.clone();
+    let captured_seam_for_seam = captured_seam.clone();
+    let mut on_seam = move |info: SeamInfo| {
+        println!();
+        println!();
+        println!(
+            "  ↘ cloud fallback ({}) — local leg: {} tokens / {} ms",
+            info.reason, info.local_tokens, info.local_latency_ms
+        );
+        println!();
+        on_cloud_for_seam.store(true, Ordering::SeqCst);
+        *captured_seam_for_seam.lock().unwrap() = Some(info);
+    };
+
+    // 7. Run.
+    let run_start = Instant::now();
+    let result = model.run_streaming_with_fallback(
+        &envelope,
+        &options,
+        &cloud_adapter,
+        &mut on_token,
+        &mut on_seam,
+    )?;
+    let run_latency_ms = run_start.elapsed().as_millis() as u32;
+
+    // 8. Summary.
+    println!();
+    println!();
+    println!("═══════════════════════════════════════════════════════════════════");
+    println!("  Summary");
+    println!("═══════════════════════════════════════════════════════════════════");
+    let local = *local_tokens.lock().unwrap();
+    let cloud = *cloud_tokens.lock().unwrap();
+    if let Some(info) = captured_seam.lock().unwrap().clone() {
+        let cloud_ms = run_latency_ms.saturating_sub(info.local_latency_ms);
+        println!("  correlation_id : {}", info.correlation_id);
+        println!("  abort reason   : {}", info.reason);
+        println!("  target chain   : device → cloud");
+        println!(
+            "  local leg      : {} tokens / {} ms / aborted",
+            local, info.local_latency_ms
+        );
+        println!(
+            "  cloud leg      : {} tokens / ~{} ms / completed",
+            cloud, cloud_ms
+        );
+    } else {
+        println!(
+            "  No fallback fired — the local leg completed in {} ms with {} tokens.",
+            run_latency_ms, local
+        );
+    }
+    println!("  total wallclock: {:?}", total_start.elapsed());
+    println!(
+        "  result text    : {}",
+        result.text().unwrap_or("(non-text)")
+    );
+
+    // The SDK records local and remote attempts under one inference trace.
+    if let Some(reference) = result.observation_ref() {
+        println!("  inference trace: {}", reference.trace_id);
+    }
+    export.finish()?;
+
+    Ok(())
+}

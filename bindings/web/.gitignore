@@ -1,0 +1,12 @@
+dist/
+LICENSE
+NOTICE
+node_modules/
+playwright-report/
+test-results/
+*.tsbuildinfo
+example/public/
+runtime/artifacts/
+# Generated outputs from the former browser experiment.
+spike/public/
+spike/dist/

@@ -1,0 +1,48 @@
+# Build artifacts
+rust/target/
+build/
+.dart_tool/
+
+# IDE files
+.idea/
+.vscode/
+*.iml
+
+# OS files
+.DS_Store
+
+# Git & CI
+.git/
+.github/
+
+# Claude config
+.claude/
+
+# Lock files (consumers generate their own)
+pubspec.lock
+**/pubspec.lock
+
+# Cargokit build artifacts (but keep build scripts and hash-relevant files)
+cargokit/build_tool/.dart_tool/
+
+# Vendored native binaries — too large for pub.dev (>100MB)
+# These are only needed for monorepo development.
+# Android: ORT pulled from Maven Central at build time (build.gradle)
+# iOS: ORT downloaded from HuggingFace at build time (build_pod.sh)
+android/src/main/jniLibs/
+ios/Frameworks/
+
+# Test artifacts
+coverage/
+test_driver/
+
+# Example app: publish the Dart source and the Android runner only. The
+# generated macOS runner is ~160KB of app icons alone and doubles the
+# archive without teaching a consumer anything. `example/test/` is listed
+# so a future test directory cannot silently grow the archive either.
+example/macos/
+example/test/
+
+# Per-folder clean scripts source tools/scripts/clean-lib.sh, which is not
+# in the published package.
+clean.sh
