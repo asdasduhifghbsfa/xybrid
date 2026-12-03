@@ -38,7 +38,7 @@ httpdate = { version = "1", optional = true }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "testing"] }
 httpmock = "0.7"
 tokio = { version = "1.0", features = ["rt", "rt-multi-thread", "macros", "time"] }
-criterion = { version = "0.5", features = ["html_reports"] }  # Benchmarks (benches/)
+criterion = { version = "0.8", features = ["html_reports"] }  # Benchmarks (benches/)
 
 # The benches read process memory on macOS through proc_pidinfo/getrusage
 # (benches/support), which std does not expose.
